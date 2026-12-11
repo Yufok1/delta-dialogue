@@ -52,9 +52,19 @@ function parseJsonBlock(text) {
 // reviewer finding.reproCmd. The human operator's verifyCmd is always allowed
 // verbatim; agent-supplied commands must be single test/check invocations with
 // no shell chaining, redirection, or inline eval flags.
-const SHELL_META_RE = /[;&|`$><\r\n]/;
+// Shell operators for sh and for Windows cmd.exe (^ escapes, %VAR% and !VAR!
+// expand, parentheses group commands).
+const SHELL_META_RE = /[;&|`$><\r\n^%!()]/;
 const INLINE_EVAL_RE = /\b(?:node|python3?|py)\s+(?:-[epc]|--eval|--print)\b/i;
-const SAFE_AGENT_CMD_RE = /^(?:npm\s+(?:test|run\s+[A-Za-z0-9:._-]+)|npx\s+(?:vitest|jest|mocha|tsx|tsc)\b|node\s+--test\b|node\s+[A-Za-z0-9_./\\-]+\.(?:c?m?js)|pytest\b|python3?\s+-m\s+(?:pytest|unittest)\b|cargo\s+(?:test|check)\b|go\s+test\b|vitest\b|jest\b|mocha\b)/i;
+// Only scripts whose name says they test or check: `npm run deploy` or
+// `npm run release` would act on the world, not test the change.
+const TEST_SCRIPT = '(?:test|tests|spec|check|lint|typecheck|type-check|unit|e2e|verify)(?:[:._-][A-Za-z0-9:._-]*)?';
+// `node <file>` only for a test file: in a test folder or named *.test / *.spec.
+const TEST_FILE = '(?:[A-Za-z0-9_.-]+[\\\\/])*(?:(?:test|tests|__tests__|spec|specs)[\\\\/][A-Za-z0-9_./\\\\-]*|[A-Za-z0-9_.-]+\\.(?:test|spec))\\.(?:c?m?js)';
+const SAFE_AGENT_CMD_RE = new RegExp(`^(?:npm\\s+(?:(?:test|t)(?:\\s|$)|run\\s+${TEST_SCRIPT}(?:\\s|$))|npx\\s+(?:vitest|jest|mocha|tsx|tsc)\\b|node\\s+--test\\b|node\\s+${TEST_FILE}(?:\\s|$)|pytest\\b|python3?\\s+-m\\s+(?:pytest|unittest)\\b|cargo\\s+(?:test|check)\\b|go\\s+test\\b|vitest\\b|jest\\b|mocha\\b)`, 'i');
+// Agent commands never download: npx would otherwise fetch a runner that
+// the repo does not have.
+const AGENT_CMD_ENV = { npm_config_yes: 'false' };
 
 function validateShellCommand(cmd, { operatorCmd = '' } = {}) {
   const clean = String(cmd || '').trim();
@@ -62,6 +72,9 @@ function validateShellCommand(cmd, { operatorCmd = '' } = {}) {
   if (operatorCmd && clean === String(operatorCmd).trim()) return { ok: true };
   if (SHELL_META_RE.test(clean)) {
     return { ok: false, reason: `Refused agent-supplied command containing shell metacharacters: "${clean}"` };
+  }
+  if (/(?:^|[\s\\/])\.\.(?:[\\/]|\s|$)/.test(clean)) {
+    return { ok: false, reason: `Refused agent-supplied command that climbs out of the repo with "..": "${clean}"` };
   }
   if (INLINE_EVAL_RE.test(clean)) {
     return { ok: false, reason: `Refused agent-supplied inline eval command: "${clean}"` };
@@ -77,7 +90,7 @@ function validateShellCommand(cmd, { operatorCmd = '' } = {}) {
 // plain kill on Windows). When logFile is given, output streams directly to
 // disk instead of growing in-memory strings during long runs, and the full
 // output is read back on close (nothing is shortened).
-function defaultRunCommand(cmd, cwd, { timeoutMs = 0, signal, logFile = '' } = {}) {
+function defaultRunCommand(cmd, cwd, { timeoutMs = 0, signal, logFile = '', env } = {}) {
   return new Promise(resolve => {
     const started = Date.now();
     let outStream = null;
@@ -99,7 +112,7 @@ function defaultRunCommand(cmd, cwd, { timeoutMs = 0, signal, logFile = '' } = {
 
     let child;
     try {
-      child = spawn(cmd, { cwd, shell: true, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
+      child = spawn(cmd, { cwd, shell: true, windowsHide: true, ...(env ? { env: { ...process.env, ...env } } : {}), stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
     } catch (e) {
       try { outStream?.end(); errStream?.end(); } catch {}
       resolve({ ok: false, code: -1, stdout: '', stderr: e.message, output: e.message, ms: 0, logFile: logFile || undefined });
@@ -411,12 +424,12 @@ async function runFactoryGoal({
   };
   const aborted = () => signal?.aborted;
 
-  const execCmd = (cmd, cwd, tag = 'cmd') => {
+  const execCmd = (cmd, cwd, tag = 'cmd', opts = {}) => {
     cmdSeq += 1;
     const logFile = clone?.factoryDir
       ? path.join(clone.factoryDir, 'logs', runId, `${String(cmdSeq).padStart(2, '0')}-${tag}`)
       : '';
-    return runCommand(cmd, cwd, { signal, logFile });
+    return runCommand(cmd, cwd, { signal, logFile, ...opts });
   };
 
   // Every fresh worktree gets the operator's setup command (dependencies)
@@ -743,7 +756,7 @@ async function runFactoryGoal({
           return { ...base, ok: true, combined: true, task, branch: wt.branch, worktreePath: wt.worktreePath, sha: committed.sha };
         }
 
-        const checkRes = await execCmd(cmd, wt.worktreePath, `verify-${task.id}-a${attempt}`);
+        const checkRes = await execCmd(cmd, wt.worktreePath, `verify-${task.id}-a${attempt}`, cmd === verifyCmd ? {} : { env: AGENT_CMD_ENV });
         emit('verify_gate', { taskId: task.id, agentId, attempt, cmd, ok: checkRes.ok, code: checkRes.code, output: checkRes.output });
         const committed = checkRes.ok ? await commitStaged({ worktreePath: wt.worktreePath, message }) : null;
         const leftovers = await cleanLeftovers({ worktreePath: wt.worktreePath, keep: b.keep });
@@ -887,7 +900,8 @@ async function runFactoryGoal({
             });
             continue;
           }
-          const repro = await execCmd(reproCmd, candidate.worktreePath, `repro-cand-${fi + 1}`);
+          const agentEnv = reproCmd === verifyCmd ? {} : { env: AGENT_CMD_ENV };
+          const repro = await execCmd(reproCmd, candidate.worktreePath, `repro-cand-${fi + 1}`, agentEnv);
           if (!repro.ok) {
             if (!baseControlWt) {
               baseControlWt = await createTaskWorktree({
@@ -913,7 +927,7 @@ async function runFactoryGoal({
               });
               continue;
             }
-            const baseRepro = await execCmd(reproCmd, baseControlWt.worktreePath, `repro-base-${fi + 1}`);
+            const baseRepro = await execCmd(reproCmd, baseControlWt.worktreePath, `repro-base-${fi + 1}`, agentEnv);
             const preExisting = !baseRepro.ok;
             verifiedFindings.push({
               ...f,

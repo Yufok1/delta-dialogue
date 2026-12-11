@@ -728,3 +728,40 @@ test('agents work in the work folder, which by default is outside this app, and 
   assert.ok(warn && warn.files.some(f => f.endsWith('AGENTS.md')));
   await result.cleanup();
 });
+
+test('agent commands: only test and check commands, no cmd.exe operators, no climbing out, and npx never downloads', async t => {
+  const ok = c => validateShellCommand(c).ok;
+  for (const c of ['npm test', 'npm t', 'npm test -- --grep add', 'npm run test:unit', 'npm run lint', 'node test/math.test.js', 'node test\\math.test.js', 'node src/add.spec.js', 'node --test', 'npx vitest run', 'pytest -k add', 'go test ./...']) {
+    assert.ok(ok(c), c);
+  }
+  for (const c of ['npm run deploy', 'npm run release', 'npm token create', 'node scripts/deploy.js', 'node test/../scripts/deploy.js', 'pytest %USERPROFILE%', 'npm test ^& calc', 'jest (a)', 'npm test !x!']) {
+    assert.ok(!ok(c), c);
+  }
+
+  // The env reaches the command, so `npx` refuses to fetch what is missing.
+  const shown = await defaultRunCommand(`"${process.execPath}" -p process.env.npm_config_yes`, os.tmpdir(), { env: { npm_config_yes: 'false' } });
+  assert.match(shown.output, /false/);
+
+  // A reviewer's repro gets that env; the operator's own command does not.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-agentenv-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
+  const sourceRepo = path.join(root, 'source');
+  fs.mkdirSync(sourceRepo);
+  createTestRepo(sourceRepo);
+  const envs = {};
+  const result = await runFactoryGoal({
+    goal: 'Fix add', sourceRepo, factoryDir: path.join(root, 'factory'), verifyCmd: 'run-tests',
+    builders: [{ provider: 'agy' }],
+    runCommand: async (cmd, cwd, opts = {}) => { envs[cmd] = opts.env || null; return { ok: cmd === 'run-tests', code: 0, output: '' }; },
+    runTurn: async ({ prompt, cwd }) => {
+      if (prompt.includes('Milestone v0.1 Planner')) return { ok: true, text: JSON.stringify({ status: 'OK', tasks: [{ id: 't1', title: 'Fix add', outcome: 'a + b', ownedGlobs: ['src/add.js'] }] }) };
+      if (prompt.includes('blind independent code Reviewer')) return { ok: true, text: JSON.stringify({ summary: 'x', findings: [{ blocking: true, summary: 's', reproCmd: 'npx vitest run' }] }) };
+      fs.writeFileSync(path.join(cwd, 'src', 'add.js'), 'exports.add = (a, b) => a + b;\n');
+      return { ok: true, text: 'fixed' };
+    },
+  });
+  assert.strictEqual(result.status, 'awaiting_approval', result.reason);
+  assert.strictEqual(envs['run-tests'], null);
+  assert.deepStrictEqual(envs['npx vitest run'], { npm_config_yes: 'false' });
+  await result.cleanup();
+});
