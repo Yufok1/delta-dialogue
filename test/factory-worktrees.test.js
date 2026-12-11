@@ -88,16 +88,20 @@ test('worktrees: isolated clone, read-only test lock, anti-gaming scan, rebase m
     readOnlyGlobs: ['test/**'],
   });
   fs.writeFileSync(path.join(wt2.worktreePath, 'src', 'a.js'), 'exports.a = () => 99;\n'); // out-of-scope for t2
-  fs.writeFileSync(path.join(wt2.worktreePath, 'src', 'b.js'), 'it.skip("x", () => {});\n'); // gaming flag
-  const badScan = await scanDiff({ worktreePath: wt2.worktreePath, baseSha: wt2.baseSha, ownedGlobs: ['src/b.js'], readOnlyGlobs: ['test/**'] });
+  fs.writeFileSync(path.join(wt2.worktreePath, 'src', 'b.test.js'), 'it.skip("x", () => {});\n'); // gaming in a test file
+  fs.writeFileSync(path.join(wt2.worktreePath, 'src', 'b.js'), 'if (done) process.exit(0);\n'); // normal outside tests
+  const badScan = await scanDiff({ worktreePath: wt2.worktreePath, baseSha: wt2.baseSha, ownedGlobs: ['src/b.js', 'src/b.test.js'], readOnlyGlobs: ['test/**'] });
   assert.strictEqual(badScan.ok, false);
   assert.deepStrictEqual(badScan.outOfScope, ['src/a.js']);
-  assert.ok(badScan.gamingFlags.includes('skipped_test'));
+  assert.deepStrictEqual(badScan.gamingFlags, ['skipped_test']);
   // Each hit says where it is, so the builder knows what to fix.
-  assert.deepStrictEqual(badScan.gamingHits.find(h => h.rule === 'skipped_test'), { rule: 'skipped_test', file: 'src/b.js', line: 'it.skip("x", () => {});' });
+  assert.deepStrictEqual(badScan.gamingHits, [{ rule: 'skipped_test', file: 'src/b.test.js', line: 'it.skip("x", () => {});', blocking: true }]);
+  // Outside test files the same patterns are only warnings, shown at approval.
+  assert.deepStrictEqual(badScan.gamingWarnings, [{ rule: 'forced_exit', file: 'src/b.js', line: 'if (done) process.exit(0);', blocking: false }]);
 
   // Fix wt2 to only touch src/b.js cleanly.
   fs.unlinkSync(path.join(wt2.worktreePath, 'src', 'a.js'));
+  fs.unlinkSync(path.join(wt2.worktreePath, 'src', 'b.test.js'));
   spawnSync('git', ['checkout', '--', 'src/a.js'], { cwd: wt2.worktreePath, windowsHide: true });
   fs.writeFileSync(path.join(wt2.worktreePath, 'src', 'b.js'), 'exports.b = () => 77;\n');
   await commitWorktreeChanges({ worktreePath: wt2.worktreePath, message: 'update b' });

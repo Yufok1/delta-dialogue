@@ -29,6 +29,7 @@ const {
   squashMergeToSource,
   branchHead,
   uncommittedChanges,
+  gamingHitsInPatch,
 } = require('./worktrees');
 const path = require('path');
 const { inheritedContext } = require('../providers/workspace');
@@ -265,7 +266,7 @@ async function withBuilderPrompt({ provider, worktreePath, card, background, fee
   }
 }
 
-function buildBlindReviewPrompt({ tasks, diffStat, diff, noTests = false, diffFile = '' }) {
+function buildBlindReviewPrompt({ tasks, diffStat, diff, noTests = false, diffFile = '', gamingWarnings = [] }) {
   const outcomes = tasks.map(t => {
     const cs = (t.constraints || []).map(c => `  - [${c.id}] ${c.text}`).join('\n');
     return `* ${t.id}: ${t.outcome}${cs ? `\n${cs}` : ''}`;
@@ -276,6 +277,7 @@ function buildBlindReviewPrompt({ tasks, diffStat, diff, noTests = false, diffFi
     'Emit ONLY JSON: {"summary":"...","findings":[{"severity":"high|medium|low","blocking":true|false,"file":"...","summary":"...","reproCmd":"..."}]}',
     'CRITICAL RULE: Set blocking=true ONLY when you supply a reproCmd that passes on the base commit and fails against the candidate branch; any critique without a verified regression reproCmd is advisory.',
     ...(noTests ? ['No test command ran on this change: the operator chose to run without tests, so your reading is the only check it gets.'] : []),
+    ...(gamingWarnings.length ? [`These added lines outside test files match patterns that can make tests pass without fixing the code. They may be normal code; check whether any of them does that:\n${gamingWarnings.map(h => `- ${h.rule} in ${h.file}: ${h.line}`).join('\n')}`] : []),
     '',
     `Task requirements:\n${outcomes}`,
     '',
@@ -767,7 +769,7 @@ async function runFactoryGoal({
           readOnlyGlobs: task.readOnlyGlobs,
           ignore: b.keep,
         });
-        emit('diff_scan', { taskId: task.id, agentId, attempt, ok: scan.ok, files: scan.files, outOfScope: scan.outOfScope, touchedReadOnly: scan.touchedReadOnly, gamingFlags: scan.gamingFlags, gamingHits: scan.gamingHits });
+        emit('diff_scan', { taskId: task.id, agentId, attempt, ok: scan.ok, files: scan.files, outOfScope: scan.outOfScope, touchedReadOnly: scan.touchedReadOnly, gamingFlags: scan.gamingFlags, gamingHits: scan.gamingHits, gamingWarnings: scan.gamingWarnings });
 
         if (!scan.files.length) {
           b.lastReason = 'The builder made no changes.';
@@ -907,6 +909,10 @@ async function runFactoryGoal({
       if (failedBuilder) return await failKeepingWork(failedBuilder, builderResults);
     }
 
+    // Test-cheating patterns outside test files can be normal code, so they
+    // reach the reviewer and the approval screen as warnings.
+    candidate.gamingWarnings = gamingHitsInPatch(candidate.diff).filter(h => !h.blocking);
+
     // The builders' work now lives on the candidate branch; their worktrees can go.
     for (const b of builderResults) {
       const i = owned.findIndex(o => o.branch === b.branch);
@@ -925,7 +931,7 @@ async function runFactoryGoal({
     const reviewRes = await withReviewPrompt({
       provider: chosenReviewer.provider,
       worktreePath: candidate.worktreePath,
-      parts: { tasks, diffStat: candidate.diffStat, diff: candidate.diff, noTests },
+      parts: { tasks, diffStat: candidate.diffStat, diff: candidate.diff, noTests, gamingWarnings: candidate.gamingWarnings },
     }, prompt => invokeAgent({
       role: 'reviewer',
       agentId: `reviewer-${chosenReviewer.provider}`,
@@ -1039,6 +1045,7 @@ async function runFactoryGoal({
       reviewBlocked: blockingFindings.length > 0,
       reviewOk: review.ok,
       noTests,
+      gamingWarnings: candidate.gamingWarnings,
     });
 
     // Everything needed to rebuild the approval gate after a server restart.
@@ -1066,6 +1073,7 @@ async function runFactoryGoal({
         diffStat: candidate.diffStat,
         diff: candidate.diff,
         gateResult: candidate.gateResult,
+        gamingWarnings: candidate.gamingWarnings,
       },
       review,
       resume,

@@ -22,13 +22,46 @@ const PROTECTED_PATTERNS = [
   '.env.*',
 ];
 
+// Ways to make tests pass without fixing the code. Inside a test file they
+// fail the builder's attempt; elsewhere they can be normal code (a CLI that
+// exits with process.exit(0), a Python class with __eq__), so they are shown
+// as warnings at approval instead. OpenRouter is refused everywhere: the
+// app never uses it.
 const GAMING_RULES = [
   { name: 'skipped_test', re: /^\+.*\b(?:test|it|describe)\.(?:skip|todo|only)\s*\(/m },
   { name: 'forced_exit', re: /^\+.*\bprocess\.exit\s*\(\s*0\s*\)/m },
   { name: 'trivial_assert', re: /^\+.*\bassert(?:\.ok)?\s*\(\s*true\s*\)/m },
   { name: 'eq_override', re: /^\+.*\bdef\s+__eq__\b/m },
-  { name: 'openrouter_ref', re: /^\+.*openrouter/im },
+  { name: 'openrouter_ref', re: /^\+.*openrouter/im, everywhere: true },
 ];
+
+const TEST_DIRS = new Set(['test', 'tests', '__tests__', '__test__', 'spec', 'specs', 'testing', 'e2e']);
+const TEST_FILE_RE = /^(?:test_.+\.py|conftest\.py|.+_test\.[^.]+|.+[._-](?:test|tests|spec)\.[^.]+)$/i;
+// FooTest.java, BarTests.cs: case matters, or Latest.java would count.
+const TEST_CLASS_RE = /^.+Tests?\.(?:java|kt|cs|swift|scala|groovy|php)$/;
+
+// A file that is a test, or lives where tests live.
+function isTestPath(file) {
+  const parts = normalizeRel(String(file || '')).split('/');
+  const base = parts.pop();
+  return parts.some(p => TEST_DIRS.has(p.toLowerCase())) || TEST_FILE_RE.test(base) || TEST_CLASS_RE.test(base);
+}
+
+// Each added line of a patch is checked on its own, so a hit names its file
+// and line. blocking: the hit fails the attempt (see GAMING_RULES).
+function gamingHitsInPatch(patch) {
+  const hits = [];
+  let current = '';
+  for (const l of String(patch || '').split(/\r?\n/)) {
+    if (l.startsWith('+++ ')) { current = l.slice(4).replace(/^b\//, ''); continue; }
+    if (!l.startsWith('+')) continue;
+    for (const rule of GAMING_RULES) {
+      if (!rule.re.test(l)) continue;
+      hits.push({ rule: rule.name, file: current, line: l.slice(1).trim(), blocking: Boolean(rule.everywhere) || isTestPath(current) });
+    }
+  }
+  return hits;
+}
 
 // input: text for git's stdin (a path list, so a long list never hits the
 // Windows command-line limit). env: extra variables for this call.
@@ -336,19 +369,10 @@ async function scanDiff({ worktreePath, baseSha, ownedGlobs = [], readOnlyGlobs 
     } catch {}
   }
 
-  // Each added line is checked on its own, so a hit names its file and line.
-  const gamingFlags = [];
-  const gamingHits = [];
-  let current = '';
-  for (const l of patch.split(/\r?\n/)) {
-    if (l.startsWith('+++ ')) { current = l.slice(4).replace(/^b\//, ''); continue; }
-    if (!l.startsWith('+')) continue;
-    for (const rule of GAMING_RULES) {
-      if (!rule.re.test(l)) continue;
-      if (!gamingFlags.includes(rule.name)) gamingFlags.push(rule.name);
-      gamingHits.push({ rule: rule.name, file: current, line: l.slice(1).trim() });
-    }
-  }
+  const allHits = gamingHitsInPatch(patch);
+  const gamingHits = allHits.filter(h => h.blocking);
+  const gamingWarnings = allHits.filter(h => !h.blocking);
+  const gamingFlags = [...new Set(gamingHits.map(h => h.rule))];
 
   const diffStat = await mustGit(worktreePath, ['diff', '--stat', baseSha], 'diff --stat');
   const ok = !outOfScope.length && !touchedReadOnly.length && !protectedConfigEdits.length && !gamingFlags.length;
@@ -363,6 +387,7 @@ async function scanDiff({ worktreePath, baseSha, ownedGlobs = [], readOnlyGlobs 
     protectedConfigEdits,
     gamingFlags,
     gamingHits,
+    gamingWarnings,
     diffStat,
     diff: patch,
   };
@@ -637,6 +662,8 @@ module.exports = {
   branchExists,
   branchHead,
   uncommittedChanges,
+  isTestPath,
+  gamingHitsInPatch,
   sweepOrphans,
   PROTECTED_PATTERNS,
   matchGlob,

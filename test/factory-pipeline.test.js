@@ -893,3 +893,38 @@ test('uncommitted changes in the source repo are named at the start, since the a
   assert.deepStrictEqual(dirty.files, ['src/add.js']);
   assert.ok(events.indexOf(dirty) < events.findIndex(e => e.type === 'stage' && e.stage === 'planner'));
 });
+
+test('test-cheating patterns outside test files are warnings for the reviewer and the approval, not failures', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-gaming-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
+  const sourceRepo = path.join(root, 'source');
+  fs.mkdirSync(sourceRepo);
+  createTestRepo(sourceRepo);
+  const events = [];
+  let reviewPrompt = '';
+  const result = await runFactoryGoal({
+    goal: 'Fix add and mul', sourceRepo, factoryDir: path.join(root, 'factory'),
+    verifyCmd: 'node test/math.test.js',
+    builders: [{ id: 'b1', provider: 'agy' }],
+    reviewer: { provider: 'claude' },
+    onEvent: ev => events.push(ev),
+    runTurn: async ({ prompt, cwd }) => {
+      if (prompt.includes('Milestone v0.1 Planner')) {
+        return { ok: true, text: JSON.stringify({ status: 'OK', tasks: [{ id: 't1', title: 'Fix math', outcome: 'add and mul work', ownedGlobs: ['src/**'] }] }) };
+      }
+      if (prompt.includes('blind independent code Reviewer')) {
+        reviewPrompt = prompt;
+        return { ok: true, text: JSON.stringify({ summary: 'fine', findings: [] }) };
+      }
+      fs.writeFileSync(path.join(cwd, 'src', 'add.js'), 'exports.add = (a, b) => a + b;\nif (require.main === module) process.exit(0);\n');
+      fs.writeFileSync(path.join(cwd, 'src', 'mul.js'), 'exports.mul = (a, b) => a * b;\n');
+      return { ok: true, text: 'done' };
+    },
+  });
+  assert.strictEqual(result.status, 'awaiting_approval', result.reason);
+  const warning = { rule: 'forced_exit', file: 'src/add.js', line: 'if (require.main === module) process.exit(0);', blocking: false };
+  assert.deepStrictEqual(result.candidate.gamingWarnings, [warning]);
+  assert.deepStrictEqual(events.find(e => e.type === 'awaiting_approval').gamingWarnings, [warning]);
+  assert.match(reviewPrompt, /forced_exit in src\/add\.js: if \(require\.main === module\) process\.exit\(0\);/);
+  await result.cleanup();
+});
