@@ -16,7 +16,8 @@ const NO_EXTRAS = ['mcp(*)', 'execute_url(*)', 'download_url(*)'];
 // Talk mode: no commands, no file reads or writes. A council with a folder may
 // read it: the folder is added to agy's workspace, and allowNonWorkspaceAccess
 // is off for the run (a user's settings.json may turn it on), so reads stay in
-// the workspace. Build mode: edits in the worktree (accept-edits), no commands.
+// the workspace. Build mode: edits in the worktree (accept-edits), no commands,
+// and outside access off too, so a builder can't reach past its worktree.
 const SETTINGS_TALK = JSON.stringify({
   agentMode: '',
   toolPermission: 'request-review',
@@ -31,6 +32,7 @@ const SETTINGS_TALK_FOLDER = JSON.stringify({
 });
 const SETTINGS_BUILD = JSON.stringify({
   agentMode: '',
+  allowNonWorkspaceAccess: false,
   permissions: { deny: ['command(*)', ...NO_EXTRAS] },
 });
 
@@ -124,7 +126,8 @@ module.exports = {
         : ['command(*)', 'execute_url(*)', 'download_url(*)'];
       settingsJson = JSON.stringify({
         agentMode: '',
-        ...(isReview ? { toolPermission: 'request-review', allowNonWorkspaceAccess: false } : {}),
+        ...(isReview ? { toolPermission: 'request-review' } : {}),
+        allowNonWorkspaceAccess: false,
         permissions: { deny },
         mcpServers: {
           [mcpName]: {

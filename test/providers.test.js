@@ -719,3 +719,12 @@ test('factory MCP pool wiring: codex, kilo, and agy receive process-local MCP co
   assert.ok(agySettings.permissions.deny.includes('command(*)'));
   assert.ok(!agySettings.permissions.deny.includes('mcp(*)'));
 });
+
+test('agy builders cannot reach outside their worktree, with or without the pool', () => {
+  const mcpConfig = { name: 'delta_pool', url: 'http://127.0.0.1:45555/mcp', token: 't' };
+  for (const args of [{ mode: 'build' }, { mode: 'build', mcpConfig }, { mode: 'review', mcpConfig }]) {
+    const a = PROVIDERS.agy.args({ cwd: '/tmp/wt', ...args });
+    const settings = JSON.parse(a[a.indexOf('--settings') + 1]);
+    assert.strictEqual(settings.allowNonWorkspaceAccess, false, JSON.stringify(args));
+  }
+});
