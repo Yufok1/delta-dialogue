@@ -82,32 +82,38 @@
               <button id="cview-chat" class="subtab active">Live Discussion</button>
               <button id="cview-report" class="subtab">Saved Report (<span id="report-count">0</span>)</button>
             </div>
-            <span id="council-badge" class="status-tag">idle</span>
+            <div class="row">
+              <button id="new-council-chat" class="btn small ghost" title="Leave this conversation and talk to the seats on the left from scratch">New conversation</button>
+              <span id="council-badge" class="status-tag">idle</span>
+            </div>
           </div>
 
           <div id="council-chat-view" class="view-body">
             <div id="directive-bar" class="notice info hidden"></div>
             <div id="council-logfile" class="help mono hidden"></div>
             <div id="council-transcript" class="feed">
-              <div class="empty-state">Add your seats and a topic on the left, then click <strong>Start Discussion</strong>.</div>
+              <div class="empty-state">Add your seats on the left. Talk with them in the box below, or give them a topic and click <strong>Start Discussion</strong>.</div>
             </div>
 
             <div class="steer-panel">
-              <form id="command-form" class="row">
-                <input id="command-input" type="text" class="grow" placeholder="Steer active council (or pick a quick directive below): e.g. REFRAME: focus on Windows security">
-                <button type="submit" class="btn">Send Directive</button>
+              <div id="chat-error" class="notice error hidden"></div>
+              <form id="command-form" class="chat-form">
+                <textarea id="command-input" rows="2" class="grow" placeholder="Talk to the seats. They answer one after another and see each other's replies. Start with @seat-name to talk to one seat."></textarea>
+                <button type="submit" class="btn primary">Send</button>
               </form>
-              <div class="quick-row">
-                <span class="help-inline">Steer:</span>
-                <button type="button" class="btn tiny" data-cmd="YIELD" data-send="1" title="Pause after current turn so you can redirect">Pause (YIELD)</button>
-                <button type="button" class="btn tiny" data-cmd="RESUME" data-send="1" title="Resume a paused council">Resume</button>
-                <button type="button" class="btn tiny" data-cmd="REFRAME: " title="Change the angle or topic mid-run">New Angle</button>
-                <button type="button" class="btn tiny" data-cmd="SPLIT: " title="Break the problem into separate sub-tasks">Split Steps</button>
-                <button type="button" class="btn tiny" data-cmd="NODE: " title="Lock discussion onto one subtopic">Lock Focus</button>
-                <button type="button" class="btn tiny" data-cmd="ELEVATE" data-send="1" title="Step up to higher-level architecture">Zoom Out</button>
-                <button type="button" class="btn tiny" data-cmd="CONVERGE: " title="Synthesize all viewpoints into one recommendation">Synthesize</button>
-                <button type="button" class="btn tiny" data-cmd="CLEAR" data-send="1" title="Clear active directive or pause">Clear</button>
-              </div>
+              <details class="quick-commands">
+                <summary>Commands (optional)</summary>
+                <div class="quick-row">
+                  <button type="button" class="btn tiny" data-cmd="YIELD" data-send="1" title="Pause the discussion after the current turn. Your messages are still answered.">Pause</button>
+                  <button type="button" class="btn tiny" data-cmd="RESUME" data-send="1" title="Carry on a paused discussion">Resume</button>
+                  <button type="button" class="btn tiny" data-cmd="REFRAME: " title="Change the angle or topic mid-run">New Angle</button>
+                  <button type="button" class="btn tiny" data-cmd="SPLIT: " title="Break the problem into separate sub-tasks">Split Steps</button>
+                  <button type="button" class="btn tiny" data-cmd="NODE: " title="Lock discussion onto one subtopic">Lock Focus</button>
+                  <button type="button" class="btn tiny" data-cmd="ELEVATE" data-send="1" title="Step up to higher-level architecture">Zoom Out</button>
+                  <button type="button" class="btn tiny" data-cmd="CONVERGE: " title="Synthesize all viewpoints into one recommendation">Synthesize</button>
+                  <button type="button" class="btn tiny" data-cmd="CLEAR" data-send="1" title="Clear the active directive or pause">Clear</button>
+                </div>
+              </details>
             </div>
           </div>
 

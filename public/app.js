@@ -8,6 +8,11 @@
     rolePickers: {},
     councilId: null,
     councilEs: null,
+    // The open council: whether the server holds it now (so its events can be
+    // followed), whether it has had a discussion, and whether one is going.
+    councilLive: false,
+    councilRan: false,
+    councilRunning: false,
     factoryRunId: null,
     factoryEs: null,
     seats: [
@@ -195,7 +200,10 @@
 
   // "kilo · kilo/maker/model:free", so every reply says which model wrote it.
   const seatModel = ev => (ev.provider ? `${ev.provider} · ${ev.model || 'default model'}${ev.effort ? ` · thinking: ${ev.effort}` : ''}` : '');
-  const seatMeta = (ev, tail) => [seatModel(ev), `Round ${ev.round}`, tail].filter(Boolean).join(' · ');
+  // A turn in a scheduled round, or one in the round your message started.
+  const turnLabel = ev => (ev.chatRound ? 'Chat' : `Round ${ev.round}`);
+  const seatMeta = (ev, tail) => [seatModel(ev), turnLabel(ev), tail].filter(Boolean).join(' · ');
+  const cardId = ev => (ev.chatRound ? `chat-${ev.chatRound}-${ev.member}` : `turn-${ev.round}-${ev.member}`);
   // Seats' CLIs and models by seat name, so streaming text can be labelled too.
   const seatInfo = new Map();
 
@@ -203,7 +211,7 @@
   // files) and its visible thinking, above its reply. Once the turn ends the
   // panel folds away under "What it did", still there to open.
   function workPanel(ev) {
-    const id = `turn-${ev.round}-${ev.member}`;
+    const id = cardId(ev);
     let card = document.getElementById(id);
     if (!card) {
       appendMsgCard({ id, title: ev.member, meta: seatMeta({ ...seatInfo.get(ev.member), ...ev }, 'working'), body: '' });
@@ -221,7 +229,7 @@
   }
 
   function closeWorkPanel(ev) {
-    const card = document.getElementById(`turn-${ev.round}-${ev.member}`);
+    const card = document.getElementById(cardId(ev));
     const panel = card && card.querySelector('.msg-work');
     if (!panel) return;
     const n = panel.querySelectorAll('.msg-steps li').length;
@@ -233,13 +241,14 @@
     if (ev.type === 'council_started') {
       seatInfo.clear();
       for (const m of ev.members || []) seatInfo.set(m.id, m);
+      setChatHint();
       const log = $('council-logfile');
       log.textContent = `Saved to data/councils/${ev.id}.jsonl${ev.folder ? ` · Folder: ${ev.folder}` : ''}`;
       log.classList.remove('hidden');
     } else if (ev.type === 'turn_start') {
-      appendMsgCard({ id: `turn-${ev.round}-${ev.member}`, title: ev.member, meta: seatMeta(ev, 'thinking...'), body: '' });
+      appendMsgCard({ id: cardId(ev), title: ev.member, meta: seatMeta(ev, 'thinking...'), body: '' });
     } else if (ev.type === 'text') {
-      appendMsgCard({ id: `turn-${ev.round}-${ev.member}`, title: ev.member, meta: seatMeta({ ...seatInfo.get(ev.member), ...ev }, 'streaming'), body: ev.text });
+      appendMsgCard({ id: cardId(ev), title: ev.member, meta: seatMeta({ ...seatInfo.get(ev.member), ...ev }, 'streaming'), body: ev.text });
     } else if (ev.type === 'activity') {
       const li = document.createElement('li');
       li.textContent = ev.step;
@@ -255,14 +264,14 @@
     } else if (ev.type === 'turn_done') {
       closeWorkPanel(ev);
       appendMsgCard({
-        id: `turn-${ev.round}-${ev.member}`,
+        id: cardId(ev),
         title: ev.member,
         meta: seatMeta(ev, `${(ev.ms / 1000).toFixed(1)}s`),
         body: ev.text,
-        pinnable: { heading: `${ev.member} (Round ${ev.round})`, author: ev.member, round: ev.round, content: ev.text },
+        pinnable: { heading: `${ev.member} (${turnLabel(ev)})`, author: ev.member, round: ev.round ?? ev.chatRound, content: ev.text },
       });
       if (ev.reportChanges) {
-        const card = $(`turn-${ev.round}-${ev.member}`);
+        const card = $(cardId(ev));
         if (card && !card.querySelector('.report-badge')) {
           const rc = ev.reportChanges;
           const parts = [
@@ -281,7 +290,7 @@
     } else if (ev.type === 'turn_error') {
       closeWorkPanel(ev);
       appendMsgCard({
-        id: `turn-${ev.round}-${ev.member}`,
+        id: cardId(ev),
         title: `${ev.member} failed (${ev.kind})`,
         meta: seatMeta(ev, 'skipped'),
         body: ev.text,
@@ -295,21 +304,56 @@
       $('start-council').disabled = false;
       $('stop-council').disabled = true;
       loadCouncilList();
+    } else if (ev.type === 'user_message') {
+      // What you wrote, as you wrote it, the moment the server has it.
+      appendMsgCard({ title: ev.to && ev.to.length ? `You, to ${ev.to.join(', ')}` : 'You', meta: ev.at ? new Date(ev.at).toLocaleTimeString() : '', body: ev.text, cls: 'user' });
+    } else if (ev.type === 'run_started') {
+      appendMsgCard({ title: 'Discussion started', meta: `${ev.rounds} round${ev.rounds === 1 ? '' : 's'}`, body: ev.topic, cls: 'command' });
+      state.councilRunning = true;
+      $('start-council').disabled = true;
+    } else if (ev.type === 'run_done') {
+      state.councilRan = true;
+      state.councilRunning = false;
+    } else if (ev.type === 'council_busy') {
+      $('council-badge').textContent = 'running';
+      $('stop-council').disabled = false;
+    } else if (ev.type === 'seats_changed') {
+      seatInfo.clear();
+      for (const m of ev.members || []) seatInfo.set(m.id, m);
+      setChatHint();
     } else if (ev.type === 'command') {
-      appendMsgCard({ title: `Directive: ${ev.name}`, meta: 'you', body: ev.systemReply, cls: 'command' });
+      appendMsgCard({ title: `You: ${ev.input || ev.name}`, meta: 'command', body: ev.systemReply, cls: 'command' });
       const bar = $('directive-bar');
       if (ev.discourse?.activeDirective || ev.discourse?.paused) {
         bar.classList.remove('hidden');
-        bar.textContent = ev.discourse.paused ? 'PAUSED (YIELD) — click Resume or Clear to continue.' : `Active directive: ${ev.discourse.activeDirective}`;
+        bar.textContent = ev.discourse.paused ? 'Discussion paused. The seats still answer your messages; Resume carries the discussion on.' : `Active directive: ${ev.discourse.activeDirective}`;
       } else {
         bar.classList.add('hidden');
       }
     } else if (ev.type === 'council_done' || ev.type === 'aborted') {
       $('council-badge').textContent = ev.status || 'stopped';
+      state.councilRunning = false;
       $('start-council').disabled = false;
       $('stop-council').disabled = true;
       loadCouncilList();
     }
+  }
+
+  // The chat box names the seats you are talking to.
+  function setChatHint() {
+    const names = [...seatInfo.keys()];
+    $('command-input').placeholder = names.length
+      ? `Talk to ${names.join(', ')}. They answer one after another and see each other's replies. Start with @${names[0]} to talk to one seat.`
+      : "Talk to the seats. They answer one after another and see each other's replies. Start with @seat-name to talk to one seat.";
+  }
+
+  // Shows a council's events from the start and keeps following them.
+  function followCouncil(id) {
+    if (state.councilEs) state.councilEs.close();
+    $('council-transcript').innerHTML = '';
+    state.councilLive = true;
+    state.councilEs = new EventSource(`/api/councils/${id}/events`);
+    state.councilEs.onmessage = m => handleCouncilEvent(JSON.parse(m.data));
   }
 
   // ---- Past discussions ----
@@ -328,7 +372,7 @@
       const when = c.createdAt ? new Date(c.createdAt).toLocaleString() : '';
       const seats = c.members.map(m => `${m.provider}${m.model ? `/${m.model.replace(/^kilo\//, '')}` : ''}${m.effort ? ` (${m.effort})` : ''}`).join(', ');
       const counts = `${c.replies} replies${c.errors ? `, ${c.errors} failed` : ''}`;
-      el.innerHTML = `<div class="msg-head"><strong>${esc(c.topic)}</strong><span class="status-tag">${esc(c.status)}</span></div>`
+      el.innerHTML = `<div class="msg-head"><strong>${esc(c.topic || 'Conversation, no topic yet')}</strong><span class="status-tag">${esc(c.status)}</span></div>`
         + `<div class="muted">${esc(when)} · ${esc(counts)}</div><div class="muted">${esc(seats)}</div>`;
       el.onclick = () => openCouncil(c.id);
       root.appendChild(el);
@@ -344,16 +388,19 @@
     switchCouncilView('chat');
     $('council-transcript').innerHTML = '';
     const running = c.live && c.status === 'running';
+    state.councilRan = !!c.ran;
+    state.councilRunning = !!c.running;
     $('council-badge').textContent = c.status;
-    $('start-council').disabled = running;
+    $('start-council').disabled = !!c.running;
     $('stop-council').disabled = !running;
-    if (running) {
-      // Still going: replay what happened so far, then keep following it live.
-      state.councilEs = new EventSource(`/api/councils/${id}/events`);
-      state.councilEs.onmessage = m => handleCouncilEvent(JSON.parse(m.data));
+    if (c.live) {
+      // Held by the server: replay what happened so far, then keep following it.
+      followCouncil(id);
     } else {
+      // From the log. Writing to it brings it back, with each seat's session.
+      state.councilLive = false;
       handleCouncilEvent({ type: 'council_started', id: c.id, members: c.members, folder: c.folder || '' });
-      appendMsgCard({ title: 'Topic', meta: c.createdAt ? new Date(c.createdAt).toLocaleString() : '', body: c.topic, cls: 'command' });
+      if (c.topic) appendMsgCard({ title: 'Topic', meta: c.createdAt ? new Date(c.createdAt).toLocaleString() : '', body: c.topic, cls: 'command' });
       for (const turn of c.turns || []) handleCouncilEvent(turn);
     }
     if (c.report) renderReport(c.report);
@@ -365,26 +412,28 @@
 
   $('start-council').onclick = async () => {
     showError('council-error', '');
-    $('council-transcript').innerHTML = '';
-    $('council-logfile').classList.add('hidden');
     switchCouncilView('chat');
+    const body = {
+      members: state.seats,
+      topic: $('council-topic').value,
+      folder: $('council-folder').value,
+      rounds: Number($('council-rounds').value) || 2,
+    };
     try {
-      const { id } = await api('/api/councils', {
-        method: 'POST',
-        body: {
-          members: state.seats,
-          topic: $('council-topic').value,
-          folder: $('council-folder').value,
-          rounds: Number($('council-rounds').value) || 2,
-        },
-      });
-      state.councilId = id;
-      $('council-badge').textContent = 'running';
+      if (state.councilId && !state.councilRan && !state.councilRunning) {
+        // You have been talking to these seats: the discussion carries on
+        // from that conversation, with the same sessions.
+        const wasLive = state.councilLive;
+        await api(`/api/councils/${state.councilId}/start`, { method: 'POST', body });
+        if (!wasLive) followCouncil(state.councilId);
+      } else {
+        $('council-logfile').classList.add('hidden');
+        const { id } = await api('/api/councils', { method: 'POST', body });
+        state.councilId = id;
+        state.councilRan = false;
+        followCouncil(id);
+      }
       $('start-council').disabled = true;
-      $('stop-council').disabled = false;
-      if (state.councilEs) state.councilEs.close();
-      state.councilEs = new EventSource(`/api/councils/${id}/events`);
-      state.councilEs.onmessage = m => handleCouncilEvent(JSON.parse(m.data));
       loadReport();
       loadCouncilList();
     } catch (err) {
@@ -396,27 +445,60 @@
     if (state.councilId) api(`/api/councils/${state.councilId}/stop`, { method: 'POST' });
   };
 
-  $('command-form').onsubmit = async e => {
-    e.preventDefault();
-    if (!state.councilId) {
-      showError('council-error', 'Start a discussion before sending a directive.');
-      return;
-    }
-    const input = $('command-input').value.trim();
-    if (!input) return;
-    try {
-      showError('council-error', '');
-      await api(`/api/councils/${state.councilId}/command`, { method: 'POST', body: { input } });
-      $('command-input').value = '';
-    } catch (err) {
-      showError('council-error', err.message);
-    }
+  $('new-council-chat').onclick = () => {
+    if (state.councilEs) { state.councilEs.close(); state.councilEs = null; }
+    Object.assign(state, { councilId: null, councilLive: false, councilRan: false, councilRunning: false });
+    seatInfo.clear();
+    setChatHint();
+    $('council-transcript').innerHTML = '<div class="empty-state">Add your seats on the left. Talk with them in the box below, or give them a topic and click <strong>Start Discussion</strong>.</div>';
+    $('council-logfile').classList.add('hidden');
+    $('directive-bar').classList.add('hidden');
+    $('council-badge').textContent = 'idle';
+    $('start-council').disabled = false;
+    $('stop-council').disabled = true;
+    showError('chat-error', '');
+    loadCouncilList();
   };
+
+  // The chat box. Before a discussion it sets the seats on the left up so you
+  // can talk to them first; after one, or on a past one, it carries on with
+  // the same seats. The seats answer in turn, like a round of the discussion.
+  async function sendChat() {
+    const input = $('command-input');
+    const text = input.value.trim();
+    if (!text) return;
+    showError('chat-error', '');
+    try {
+      if (!state.councilId) {
+        const { id } = await api('/api/councils', {
+          method: 'POST',
+          body: { members: state.seats, folder: $('council-folder').value, start: false },
+        });
+        state.councilId = id;
+        state.councilRan = false;
+        followCouncil(id);
+        loadReport();
+      }
+      const wasLive = state.councilLive;
+      await api(`/api/councils/${state.councilId}/message`, { method: 'POST', body: { text } });
+      if (!wasLive) followCouncil(state.councilId);
+      input.value = '';
+      loadCouncilList();
+    } catch (err) {
+      showError('chat-error', err.message);
+    }
+  }
+
+  $('command-form').onsubmit = e => { e.preventDefault(); sendChat(); };
+  // Enter sends; Shift+Enter starts a new line.
+  $('command-input').addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendChat(); }
+  });
 
   document.querySelectorAll('[data-cmd]').forEach(btn => {
     btn.onclick = () => {
       $('command-input').value = btn.dataset.cmd;
-      if (btn.dataset.send) $('command-form').requestSubmit();
+      if (btn.dataset.send) sendChat();
       else $('command-input').focus();
     };
   });

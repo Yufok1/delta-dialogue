@@ -291,3 +291,83 @@ test('http server: serves static UI, blocks OpenRouter, runs council + commands 
     try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch {}
   }
 });
+
+test('http council chat: talk to seats before, during and after a discussion, and pick it up after a restart', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-chat-'));
+  const calls = [];
+  const runTurn = async ({ provider, prompt, session }) => {
+    calls.push({ provider, prompt, session });
+    return { ok: true, kind: 'ok', ms: 1, session: `s-${provider}`, text: `${provider} reply ${calls.length}` };
+  };
+  const appOptions = {
+    factoryDir: path.join(root, 'factory'),
+    reportsDir: path.join(root, 'reports'),
+    councilsDir: path.join(root, 'councils'),
+    workhorseLogPath: path.join(root, 'live.log'),
+    runTurn,
+    statusFn: async id => ({ id, name: id, installed: true, signedIn: 'yes', canSignIn: false }),
+    listModelsFn: async id => ({ provider: id, models: [], note: '' }),
+  };
+  const post = (url, body) => fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  let app = createAppServer(appOptions);
+  let { url } = await app.start({ port: 0 });
+  try {
+    const members = [{ id: 'c1', provider: 'claude' }, { id: 'x1', provider: 'codex' }];
+    // Seats set up with no topic and no discussion yet.
+    const made = await post(`${url}/api/councils`, { members, start: false });
+    assert.strictEqual(made.status, 201);
+    const { id, status } = await made.json();
+    assert.strictEqual(status, 'idle');
+    const get = () => fetch(`${url}/api/councils/${id}`).then(r => r.json());
+
+    // Plain words are a message, not a refused command.
+    const sent = await post(`${url}/api/councils/${id}/message`, { text: 'Hi both, how would you split this work?' });
+    assert.strictEqual(sent.status, 202);
+    const afterChat = await waitFor(async () => { const c = await get(); return c.status === 'idle' && c.transcript.length === 2 ? c : null; });
+    assert.deepStrictEqual(afterChat.transcript.map(t => [t.member, t.chatRound]), [['c1', 1], ['x1', 1]]);
+    assert.strictEqual(afterChat.turns[0].type, 'user_message');
+    assert.match(calls[1].prompt, /how would you split this work\?[\s\S]*\[c1\]: claude reply 1/);
+
+    // A command still works when written as one, and shows what was typed.
+    const cmd = await post(`${url}/api/councils/${id}/message`, { text: 'NODE: storage' }).then(r => r.json());
+    assert.strictEqual(cmd.name, 'NODE');
+    assert.strictEqual(cmd.input, 'NODE: storage');
+    const unknown = await post(`${url}/api/councils/${id}/message`, { text: '@nobody hi' });
+    assert.strictEqual(unknown.status, 400);
+    assert.match((await unknown.json()).error, /No seat is named "nobody"\. Seats: c1, x1\./);
+
+    // Starting the discussion keeps the conversation and the sessions.
+    const started = await post(`${url}/api/councils/${id}/start`, { topic: 'Plan the storage layer', rounds: 1 });
+    assert.strictEqual(started.status, 200);
+    const afterRun = await waitFor(async () => { const c = await get(); return c.status === 'done' ? c : null; });
+    assert.strictEqual(afterRun.ran, true);
+    assert.deepStrictEqual(calls.slice(2).map(c => c.session), ['s-claude', 's-codex']);
+    assert.match(calls[2].prompt, /Topic:\nPlan the storage layer/);
+
+    // After the discussion: one seat by name.
+    await post(`${url}/api/councils/${id}/message`, { text: '@x1 say more about that' });
+    await waitFor(async () => { const c = await get(); return c.status === 'done' && c.transcript.length === 5 ? c : null; });
+    assert.strictEqual(calls[4].provider, 'codex');
+    assert.match(calls[4].prompt, /to x1\]: @x1 say more about that/);
+
+    // After a restart the council answers again, from the same sessions.
+    await app.close();
+    app = createAppServer(appOptions);
+    ({ url } = await app.start({ port: 0 }));
+    const past = await get();
+    assert.strictEqual(past.live, false);
+    assert.strictEqual(past.status, 'done');
+    assert.ok(past.turns.some(t => t.type === 'user_message'));
+    assert.strictEqual(past.events, undefined);
+    const again = await post(`${url}/api/councils/${id}/message`, { text: 'Any last thoughts?' });
+    assert.strictEqual(again.status, 202);
+    const revived = await waitFor(async () => { const c = await get(); return c.live && c.status === 'done' && c.transcript.length === 7 ? c : null; });
+    assert.deepStrictEqual(calls.slice(5).map(c => c.session), ['s-claude', 's-codex']);
+    // c1 had not heard x1's last answer; it hears it now, before the new message.
+    assert.match(calls[5].prompt, /\[x1\]: codex reply 5[\s\S]*Any last thoughts\?/);
+    assert.strictEqual(revived.topic, 'Plan the storage layer');
+  } finally {
+    await app.close();
+    try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch {}
+  }
+});

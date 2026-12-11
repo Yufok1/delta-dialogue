@@ -18,6 +18,7 @@ Council Browser UI and Coding Factory Milestone v0.1 are implemented with zero n
 - [x] Council loop: rounds, turn order, who hears what, self-chosen personas
 - [x] Browser UI: Council Chamber + Coding Factory v0.1 control plane (`npm start`)
 - [x] Report board, discourse commands (`REFRAME`, `SPLIT`, `YIELD`, `NODE`, `ELEVATE`, `CONVERGE`, `ANALYZE`, `STACK`, `CLEAR`)
+- [x] Talk with the seats in plain words, before a discussion, during one and after it. Your message goes round the table like a round of the discussion: the first seat answers, the next sees your message and that answer, and so on. Start with `@seat-name` to talk to one seat. During a discussion your round starts when the seat that is speaking finishes, then the discussion carries on. Commands still work when written as one (`REFRAME: ...`, `/split`).
 - [x] Coding Factory Milestone v0.1: isolated git worktrees, SQLite WAL+FTS5/JSONL pool & audit trail over localhost HTTP MCP, blind review, serial merge queue, human approve/reject squash-merge gate
 - [x] Model pickers for every council seat and factory role (planner, both builders, reviewer). The lists come from each CLI: `agy models`, `kilo models kilo --verbose`, Codex's own model cache, and Claude's model names. You can also type any ID.
 - [x] Thinking level for every seat and role. Each menu offers only the levels that model accepts: Claude's and agy's `--effort`, Codex's `model_reasoning_effort` (per model, from its cache) and Kilo's `--variant` (per model, from `kilo models kilo --verbose`).

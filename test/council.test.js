@@ -314,3 +314,167 @@ test('council passes each seat\'s live steps and thinking on as events, in order
     ['turn_done', 'seat-a', 'Found it.'],
   ]);
 });
+
+// ---- Talking with the seats ----
+const { createCouncil, PERSON } = require('../server/council');
+
+const threeSeats = () => [
+  { id: 'alpha', provider: 'claude', model: 'm-a' },
+  { id: 'beta', provider: 'codex', model: 'm-b' },
+  { id: 'gamma', provider: 'agy', model: 'm-c' },
+];
+// A fake CLI: answers "<seat>-<n>" and keeps one session per seat.
+function fakeSeats(members, calls) {
+  return async ({ model, prompt, session }) => {
+    const id = members.find(m => m.model === model).id;
+    calls.push({ id, prompt, session });
+    const n = calls.filter(c => c.id === id).length;
+    return { ok: true, kind: 'ok', text: `${id}-${n}`, session: `ses-${id}`, ms: 1 };
+  };
+}
+
+test('chat: a message before any discussion goes round the table in order, each seat seeing the message and the seats before it', async () => {
+  const members = threeSeats();
+  const calls = [];
+  const events = [];
+  const council = createCouncil({ members, runTurn: fakeSeats(members, calls), onEvent: ev => events.push(ev) });
+  await council.say('What would you each look at first?');
+
+  assert.deepStrictEqual(calls.map(c => c.id), ['alpha', 'beta', 'gamma']);
+  assert.match(calls[0].prompt, /No discussion topic has been set yet/);
+  assert.ok(calls[0].prompt.includes(`[${PERSON}]: What would you each look at first?`));
+  assert.match(calls[0].prompt, /You are the seat named "alpha"/);
+  // Beta sees the message and alpha's answer; gamma sees both answers.
+  assert.match(calls[1].prompt, /What would you each look at first\?[\s\S]*\[alpha\]: alpha-1/);
+  assert.match(calls[2].prompt, /\[alpha\]: alpha-1[\s\S]*\[beta\]: beta-1/);
+  assert.match(calls[2].prompt, /one group conversation/);
+
+  // The message is shown the moment it arrives, before any seat answers.
+  const types = events.map(e => e.type);
+  assert.ok(types.indexOf('user_message') < types.indexOf('turn_start'));
+  assert.deepStrictEqual(events.find(e => e.type === 'user_message').text, 'What would you each look at first?');
+  assert.deepStrictEqual(council.transcript.map(t => `${t.chatRound}:${t.member}`), ['1:alpha', '1:beta', '1:gamma']);
+  assert.strictEqual(council.ran, false);
+});
+
+test('chat: the conversation carries into the discussion, with the same sessions', async () => {
+  const members = threeSeats();
+  const calls = [];
+  const council = createCouncil({ members, runTurn: fakeSeats(members, calls) });
+  await council.say('Keep it practical.');
+  await council.start({ topic: 'Pick a database', rounds: 1 });
+
+  const run = calls.slice(3);
+  assert.deepStrictEqual(run.map(c => [c.id, c.session]), [['alpha', 'ses-alpha'], ['beta', 'ses-beta'], ['gamma', 'ses-gamma']]);
+  assert.match(run[0].prompt, /Topic:\nPick a database/);
+  // Alpha hears what beta and gamma said after it in the chat.
+  assert.match(run[0].prompt, /\[beta\]: beta-1[\s\S]*\[gamma\]: gamma-1/);
+  assert.doesNotMatch(run[0].prompt, /Keep it practical/);
+  assert.strictEqual(council.ran, true);
+});
+
+test('chat: a message during a discussion starts a round once the speaking seat finishes, then the discussion carries on', async () => {
+  const members = [{ id: 'a', provider: 'claude', model: 'm-a' }, { id: 'b', provider: 'codex', model: 'm-b' }];
+  const calls = [];
+  let council;
+  const inner = fakeSeats(members, calls);
+  const runTurn = async args => {
+    const res = await inner(args);
+    if (calls.length === 1) council.say('Focus on cost, please.');
+    return res;
+  };
+  council = createCouncil({ members, runTurn });
+  await council.start({ topic: 'Hosting', rounds: 2 });
+
+  assert.deepStrictEqual(
+    council.transcript.map(t => (t.chatRound ? `chat:${t.member}` : `${t.round}:${t.member}`)),
+    ['1:a', 'chat:a', 'chat:b', '1:b', '2:a', '2:b']
+  );
+  // The seat that just spoke answers the message too, and b hears a's answer.
+  assert.match(calls[1].prompt, /Focus on cost, please\./);
+  assert.match(calls[2].prompt, /Focus on cost, please\.[\s\S]*\[a\]: a-2/);
+});
+
+test('chat: a message to one seat by name is answered by that seat, and the others see it later', async () => {
+  const members = threeSeats();
+  const calls = [];
+  const council = createCouncil({ members, runTurn: fakeSeats(members, calls) });
+  await council.say('@beta what did you mean?', { to: ['beta'] });
+  assert.deepStrictEqual(calls.map(c => c.id), ['beta']);
+  assert.ok(calls[0].prompt.includes(`[${PERSON}, to beta]: @beta what did you mean?`));
+
+  await council.say('Thanks. Anyone disagree?');
+  assert.deepStrictEqual(calls.slice(1).map(c => c.id), ['alpha', 'beta', 'gamma']);
+  assert.match(calls[1].prompt, /to beta\]: @beta what did you mean\?[\s\S]*\[beta\]: beta-1[\s\S]*Anyone disagree\?/);
+});
+
+test('chat: messages sent while the seats are answering wait for the next round instead of interrupting it', async () => {
+  const members = [{ id: 'a', provider: 'claude', model: 'm-a' }, { id: 'b', provider: 'codex', model: 'm-b' }];
+  const calls = [];
+  let council;
+  const inner = fakeSeats(members, calls);
+  const runTurn = async args => {
+    const res = await inner(args);
+    if (calls.length === 1) council.say('Second thought.');
+    return res;
+  };
+  council = createCouncil({ members, runTurn });
+  await council.say('First thought.');
+  assert.deepStrictEqual(council.transcript.map(t => `${t.chatRound}:${t.member}`), ['1:a', '1:b', '2:a', '2:b']);
+  assert.doesNotMatch(calls[1].prompt, /Second thought/);
+  assert.match(calls[2].prompt, /\[b\]: b-1[\s\S]*Second thought\./);
+});
+
+test('chat: a paused discussion still answers messages, and resumes only when told', async () => {
+  const members = [{ id: 'a', provider: 'claude', model: 'm-a' }];
+  const calls = [];
+  let paused = true;
+  let release;
+  const council = createCouncil({
+    members,
+    runTurn: fakeSeats(members, calls),
+    waitIfPaused: () => (paused ? new Promise(r => { release = r; }) : Promise.resolve()),
+  });
+  const run = council.start({ topic: 'T', rounds: 1 });
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(calls.length, 0);
+  council.say('While you wait: any questions?');
+  await new Promise(r => setTimeout(r, 10));
+  assert.deepStrictEqual(council.transcript.map(t => t.chatRound ? 'chat' : 'run'), ['chat']);
+  paused = false;
+  release();
+  await run;
+  assert.deepStrictEqual(council.transcript.map(t => t.chatRound ? 'chat' : 'run'), ['chat', 'run']);
+});
+
+test('chat: stop ends the answers in hand, and the next message is answered again', async () => {
+  const members = threeSeats();
+  const calls = [];
+  let council;
+  const inner = fakeSeats(members, calls);
+  const runTurn = async args => { const r = await inner(args); if (calls.length === 1) council.stop(); return r; };
+  council = createCouncil({ members, runTurn });
+  await council.say('Hello');
+  assert.deepStrictEqual(calls.map(c => c.id), ['alpha']);
+  await council.say('Hello again');
+  assert.deepStrictEqual(calls.map(c => c.id), ['alpha', 'alpha', 'beta', 'gamma']);
+});
+
+test('chat: a council brought back from its log keeps sessions and what each seat has not yet heard', async () => {
+  const members = [{ id: 'a', provider: 'claude', model: 'm-a' }, { id: 'b', provider: 'codex', model: 'm-b' }];
+  const calls = [];
+  const council = createCouncil({
+    members,
+    topic: 'Old topic',
+    runTurn: fakeSeats(members, calls),
+    restore: {
+      seats: { a: { session: 'old-a', cursor: 1, turns: 1 }, b: { session: 'old-b', cursor: 2, turns: 1 } },
+      replies: [{ member: 'a', text: 'a said' }, { member: 'b', text: 'b said' }],
+      ran: true,
+    },
+  });
+  await council.say('Picking this back up.');
+  assert.deepStrictEqual(calls.map(c => c.session), ['old-a', 'old-b']);
+  assert.match(calls[0].prompt, /\[b\]: b said[\s\S]*Picking this back up\./);
+  assert.doesNotMatch(calls[1].prompt, /b said/);
+});

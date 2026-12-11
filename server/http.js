@@ -8,9 +8,9 @@ const path = require('path');
 const crypto = require('crypto');
 const { URL } = require('url');
 const providers = require('./providers');
-const { runCouncil, DEFAULT_CWD: COUNCIL_CWD } = require('./council');
+const { createCouncil, DEFAULT_CWD: COUNCIL_CWD, PERSON } = require('./council');
 const { isValidEffort } = require('./providers/common');
-const { COMMAND_DEFS, createDiscourseState, applyCommand } = require('./commands');
+const { COMMAND_DEFS, createDiscourseState, applyCommand, parseCommand, explicitCommand, addressedSeats } = require('./commands');
 const { createReportBoard, DEFAULT_REPORTS_DIR } = require('./report-board');
 const { DEFAULT_FACTORY_ROLES, PRIVACY_TIERS, isForbiddenModel, validateRoute } = require('./factory/router');
 const { createFactoryStore, DEFAULT_FACTORY_DIR } = require('./factory/store');
@@ -115,7 +115,7 @@ function attachSse(req, res, clients, history) {
 // that joins later gets the finished turns.
 // Live thinking is sent only while it streams too. Steps ("activity") are
 // small and kept, so a page that reconnects still sees what each seat did.
-const LIVE_ONLY = new Set(['text', 'agent_text', 'thinking']);
+const LIVE_ONLY = new Set(['text', 'agent_text', 'thinking', 'council_busy']);
 
 // A council's log: one JSON line per event (never the streaming text), written
 // as it happens so a crash or restart loses nothing.
@@ -127,22 +127,47 @@ function appendLog(file, ev) {
 
 const COUNCIL_ID_RE = /^c-[0-9a-f]{8}$/;
 
-// Rebuilds a past council from its log file.
+// Rebuilds a past council from its log file. `restore` is what the seats need
+// to pick the conversation up again: each seat's session and how far it has
+// read, and the shared transcript in order. Seats from logs that kept no
+// session start fresh and are given the whole conversation on their next turn.
 function readCouncilLog(file) {
-  const out = { id: '', topic: '', rounds: 0, members: [], createdAt: '', workspace: '', folder: '', status: 'interrupted', turns: [], transcript: [], notes: [], report: null };
+  const out = { id: '', topic: '', rounds: 0, members: [], createdAt: '', workspace: '', folder: '', status: 'interrupted', turns: [], transcript: [], notes: [], report: null, events: [] };
+  const restore = { seats: {}, replies: [], chatRounds: 0, ran: false };
+  const seat = id => (restore.seats[id] ||= { session: '', cursor: 0, turns: 0 });
   let lines;
   try { lines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean); } catch { return null; }
   for (const line of lines) {
     let ev;
     try { ev = JSON.parse(line); } catch { continue; }
+    out.events.push(ev);
     if (ev.type === 'council_started') Object.assign(out, { id: ev.id, topic: ev.topic, rounds: ev.rounds, members: ev.members || [], createdAt: ev.createdAt, workspace: ev.workspace || '', folder: ev.folder || '' });
-    else if (ev.type === 'turn_done') { out.turns.push(ev); out.transcript.push(ev); }
-    else if (ev.type === 'turn_error') out.turns.push(ev);
+    else if (ev.type === 'run_started') { if (ev.topic) out.topic = ev.topic; out.rounds = ev.rounds || out.rounds; }
+    else if (ev.type === 'seats_changed') { out.members = ev.members || out.members; if (typeof ev.folder === 'string') out.folder = ev.folder; }
+    else if (ev.type === 'turn_done') {
+      out.turns.push(ev);
+      out.transcript.push(ev);
+      restore.replies.push({ member: ev.member, text: ev.text });
+      const s = seat(ev.member);
+      s.cursor = restore.replies.length;
+      s.turns++;
+    } else if (ev.type === 'turn_error') out.turns.push(ev);
+    else if (ev.type === 'user_message') out.turns.push(ev);
+    else if (ev.type === 'chat_round_start') {
+      restore.chatRounds = Math.max(restore.chatRounds, ev.chatRound || 0);
+      for (const m of ev.messages || []) restore.replies.push({ member: PERSON, person: true, text: m.text, to: m.to || [] });
+    } else if (ev.type === 'seat_session') seat(ev.member).session = ev.session;
+    else if (ev.type === 'run_done') restore.ran = true;
     else if (ev.type === 'report_updated' && ev.board) out.report = ev.board;
     else if (ev.type === 'note' || ev.type === 'command') out.notes.push(ev);
-    else if (ev.type === 'council_done') out.status = ev.status || 'done';
-    else if (ev.type === 'council_error') out.status = 'error';
+    else if (ev.type === 'council_done') {
+      out.status = ev.status || 'done';
+      // Logs from before chat had a council_done only after a full run.
+      if (out.status === 'done') restore.ran = true;
+    } else if (ev.type === 'council_error') out.status = 'error';
   }
+  for (const id of Object.keys(restore.seats)) if (!restore.seats[id].session) restore.seats[id].cursor = 0;
+  out.restore = restore;
   return out.id ? out : null;
 }
 
@@ -247,6 +272,136 @@ function createAppServer({
       errors: (c.turns || []).filter(t => t.type === 'turn_error').length,
     })).sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
   }
+  // ---- Council records ----
+  // Checks the seats a request names; returns { members } or { error }.
+  function councilSeats(list) {
+    const members = (Array.isArray(list) ? list : [])
+      .filter(m => m && typeof m === 'object')
+      .map((m, i) => ({
+        id: String(m.id || `seat-${i + 1}`).trim() || `seat-${i + 1}`,
+        provider: String(m.provider || ''),
+        model: String(m.model || '').trim(),
+        effort: String(m.effort || '').trim(),
+        personaMode: m.personaMode ? String(m.personaMode) : undefined,
+        selfPersona: Boolean(m.selfPersona),
+        persona: String(m.persona || ''),
+      }));
+    for (const m of members) {
+      if (!Object.prototype.hasOwnProperty.call(providers.PROVIDERS, m.provider)) return { error: `Seat "${m.id}" has an unknown CLI "${m.provider}".` };
+      if (isForbiddenModel(m.model)) return { error: `Blocked model "${m.model}": OpenRouter and unverified free auto-routers are disallowed.` };
+      const conflict = providers.PROVIDERS[m.provider].effortConflict?.(m.model, m.effort);
+      if (conflict) return { error: `Seat "${m.id}": ${conflict}` };
+      if (m.effort && !isValidEffort(m.effort)) return { error: `Seat "${m.id}" has an invalid thinking level "${m.effort}".` };
+    }
+    return { members };
+  }
+
+  // An optional folder the seats can read (never change); returns { folder } or { error }.
+  function councilFolder(value) {
+    let folder = String(value || '').trim();
+    if (!folder) return { folder: '' };
+    if (!path.isAbsolute(folder)) return { error: `Folder must be a full path, such as C:\\Users\\you\\project. Got "${folder}".` };
+    folder = path.resolve(folder);
+    let st = null;
+    try { st = fs.statSync(folder); } catch {}
+    if (!st) return { error: `Folder not found: ${folder}` };
+    if (!st.isDirectory()) return { error: `${folder} is a file, not a folder.` };
+    return { folder };
+  }
+
+  const seatView = m => ({ id: m.id, provider: m.provider, model: m.model, effort: m.effort, personaMode: m.personaMode || '', persona: m.persona });
+
+  // A council the page can talk to. New ones are logged from their first
+  // event; one read back from its log (`past`) keeps its seats' sessions and
+  // the shared transcript, so the conversation carries on where it stopped.
+  function liveCouncil({ id, members, topic, folder, reportOn = true, createdAt, past = null }) {
+    const board = past
+      ? getCouncilReportBoard(id)
+      : createReportBoard({ title: `Collective Report: ${(topic || 'Council').slice(0, 80)}`, dir: reportsDir, baseName: id });
+    const rec = {
+      id,
+      status: past ? (past.restore.ran ? 'done' : past.status === 'interrupted' ? 'interrupted' : 'idle') : 'idle',
+      topic,
+      folder,
+      rounds: past?.rounds || 0,
+      members,
+      discourse: createDiscourseState(topic),
+      reportBoard: board,
+      pauseWaiters: [],
+      events: past ? past.events.filter(ev => !LIVE_ONLY.has(ev.type)) : [],
+      transcript: past ? past.transcript.slice() : [],
+      turns: past ? past.turns.slice() : [],
+      sseClients: new Set(),
+      createdAt,
+      logFile: path.join(councilsDir, `${id}.jsonl`),
+      failed: false,
+    };
+    councils.set(id, rec);
+    councilReports.set(id, board);
+    try { fs.mkdirSync(councilsDir, { recursive: true }); } catch {}
+    if (!past) {
+      pushSse(rec, { type: 'council_started', id, topic, rounds: 0, members: members.map(seatView), workspace: COUNCIL_CWD, folder, createdAt });
+    }
+    rec.council = createCouncil({
+      members,
+      topic,
+      folder,
+      reportBoard: reportOn ? board : null,
+      runTurn,
+      restore: past ? past.restore : null,
+      getContext: () => ({ topic: rec.discourse.topic, directive: rec.discourse.activeDirective }),
+      waitIfPaused: () => (rec.discourse.paused ? new Promise(resolve => rec.pauseWaiters.push(resolve)) : Promise.resolve()),
+      onEvent: ev => {
+        if (ev.type === 'council_busy') { rec.status = 'running'; rec.failed = false; }
+        if (ev.type === 'council_error') rec.failed = true;
+        if (ev.type === 'idle') {
+          rec.status = rec.failed ? 'error' : ev.aborted ? 'stopped' : rec.council.ran ? 'done' : 'idle';
+          pushSse(rec, { type: 'council_done', status: rec.status, transcript: rec.transcript });
+          return;
+        }
+        if (ev.type === 'turn_done') { const { type, ...entry } = ev; rec.transcript.push(entry); }
+        if (ev.type === 'turn_done' || ev.type === 'turn_error' || ev.type === 'user_message') rec.turns.push(ev);
+        pushSse(rec, ev);
+      },
+    });
+    return rec;
+  }
+
+  // A council running now, or a past one brought back from its log.
+  function councilFor(id) {
+    const live = councils.get(id);
+    if (live) return live;
+    if (!COUNCIL_ID_RE.test(String(id || ''))) return null;
+    const past = readCouncilLog(path.join(councilsDir, `${id}.jsonl`));
+    if (!past) return null;
+    return liveCouncil({ id, members: past.members, topic: past.topic, folder: past.folder, createdAt: past.createdAt, past });
+  }
+
+  function startCouncilRun(rec, topic, rounds) {
+    rec.topic = topic;
+    rec.rounds = rounds;
+    rec.discourse.topic = topic;
+    rec.council.start({ rounds, topic });
+  }
+
+  // Applies a discourse command and shows it in the feed with what was typed.
+  function councilCommand(rec, parsed, raw) {
+    if (parsed.name === 'RESUME') {
+      rec.discourse.paused = false;
+      while (rec.pauseWaiters.length) rec.pauseWaiters.shift()();
+      const ev = { type: 'command', name: 'RESUME', input: raw, systemReply: 'Resumed council.', discourse: rec.discourse };
+      pushSse(rec, ev);
+      return ev;
+    }
+    const applied = applyCommand(rec.discourse, parsed);
+    if (!applied.parsed) return null;
+    rec.discourse = applied.state;
+    if (!rec.discourse.paused) while (rec.pauseWaiters.length) rec.pauseWaiters.shift()();
+    const ev = { type: 'command', name: applied.parsed.name, input: raw, systemReply: applied.systemReply, discourse: rec.discourse };
+    pushSse(rec, ev);
+    return ev;
+  }
+
   const runsDir = path.join(factoryDir, 'runs');
 
   // Finished runs are saved so the runs list, and any candidate still waiting
@@ -418,122 +573,92 @@ function createAppServer({
 
     if (method === 'POST' && p === '/api/councils') {
       const body = await readJson(req);
-      const members = (Array.isArray(body.members) ? body.members : [])
-        .filter(m => m && typeof m === 'object')
-        .map((m, i) => ({
-          id: String(m.id || `seat-${i + 1}`).trim() || `seat-${i + 1}`,
-          provider: String(m.provider || ''),
-          model: String(m.model || '').trim(),
-          effort: String(m.effort || '').trim(),
-          personaMode: m.personaMode ? String(m.personaMode) : undefined,
-          selfPersona: Boolean(m.selfPersona),
-          persona: String(m.persona || ''),
-        }));
+      const seats = councilSeats(body.members);
       const topic = String(body.topic || '').trim();
       const rounds = Math.max(1, Math.min(10, Number(body.rounds) || 2));
-      if (!members.length || !topic) {
-        sendJson(res, 400, { error: 'Council requires at least one member and a non-empty topic.' });
+      // start: false sets the seats up without a discussion, so the person can
+      // talk with them first; the conversation carries into the run.
+      const startNow = body.start !== false;
+      if (!seats.error && (!seats.members.length || (startNow && !topic))) {
+        sendJson(res, 400, { error: startNow ? 'Council requires at least one member and a non-empty topic.' : 'Add at least one seat.' });
         return;
       }
-      // An optional folder the seats can read (never change).
-      let folder = String(body.folder || '').trim();
-      if (folder) {
-        if (!path.isAbsolute(folder)) {
-          sendJson(res, 400, { error: `Folder must be a full path, such as C:\\Users\\you\\project. Got "${folder}".` });
-          return;
-        }
-        folder = path.resolve(folder);
-        let st = null;
-        try { st = fs.statSync(folder); } catch {}
-        if (!st) { sendJson(res, 400, { error: `Folder not found: ${folder}` }); return; }
-        if (!st.isDirectory()) { sendJson(res, 400, { error: `${folder} is a file, not a folder.` }); return; }
-      }
-      for (const m of members) {
-        if (!Object.prototype.hasOwnProperty.call(providers.PROVIDERS, m.provider)) {
-          sendJson(res, 400, { error: `Seat "${m.id}" has an unknown CLI "${m.provider}".` });
-          return;
-        }
-        if (isForbiddenModel(m.model)) {
-          sendJson(res, 400, { error: `Blocked model "${m.model}": OpenRouter and unverified free auto-routers are disallowed.` });
-          return;
-        }
-        const conflict = providers.PROVIDERS[m.provider].effortConflict?.(m.model, m.effort);
-        if (conflict) { sendJson(res, 400, { error: `Seat "${m.id}": ${conflict}` }); return; }
-        if (m.effort && !isValidEffort(m.effort)) {
-          sendJson(res, 400, { error: `Seat "${m.id}" has an invalid thinking level "${m.effort}".` });
-          return;
-        }
-      }
-
-      const id = `c-${crypto.randomUUID().slice(0, 8)}`;
-      const controller = new AbortController();
-      const councilBoard = createReportBoard({
-        title: `Collective Report: ${topic.slice(0, 80)}`,
-        dir: reportsDir,
-        baseName: id,
-      });
-      const rec = {
-        id,
-        status: 'running',
+      const where = councilFolder(body.folder);
+      if (where.error) { sendJson(res, 400, { error: where.error }); return; }
+      if (seats.error) { sendJson(res, 400, { error: seats.error }); return; }
+      const rec = liveCouncil({
+        id: `c-${crypto.randomUUID().slice(0, 8)}`,
+        members: seats.members,
         topic,
-        folder,
-        rounds,
-        members,
-        discourse: createDiscourseState(topic),
-        reportBoard: councilBoard,
-        controller,
-        pauseWaiters: [],
-        events: [],
-        transcript: [],
-        turns: [],
-        sseClients: new Set(),
+        folder: where.folder,
+        reportOn: body.collectiveReport !== false,
         createdAt: new Date().toISOString(),
-        logFile: path.join(councilsDir, `${id}.jsonl`),
-      };
-      councils.set(id, rec);
-      councilReports.set(id, councilBoard);
-      try { fs.mkdirSync(councilsDir, { recursive: true }); } catch {}
-      pushSse(rec, {
-        type: 'council_started',
-        id,
-        topic,
-        rounds,
-        members: members.map(m => ({ id: m.id, provider: m.provider, model: m.model, effort: m.effort, personaMode: m.personaMode || '', persona: m.persona })),
-        workspace: COUNCIL_CWD,
-        folder,
-        createdAt: rec.createdAt,
       });
+      if (startNow) startCouncilRun(rec, topic, rounds);
+      sendJson(res, 201, { id: rec.id, status: rec.status });
+      return;
+    }
 
-      const waitIfPaused = () => {
-        if (!rec.discourse.paused || controller.signal.aborted) return Promise.resolve();
-        return new Promise(resolve => rec.pauseWaiters.push(resolve));
-      };
+    // Starts the discussion on a council the person has been talking to, so
+    // the seats keep what was said. Seats or a folder sent with it replace
+    // the council's; seats that are unchanged keep their sessions.
+    const councilStart = p.match(/^\/api\/councils\/([^/]+)\/start$/);
+    if (method === 'POST' && councilStart) {
+      const rec = councilFor(councilStart[1]);
+      if (!rec) { sendJson(res, 404, { error: 'Council not found' }); return; }
+      const body = await readJson(req);
+      if (rec.council.running) { sendJson(res, 409, { error: 'This council is already running a discussion.' }); return; }
+      const topic = String(body.topic || '').trim() || rec.topic;
+      if (!topic) { sendJson(res, 400, { error: 'Write what the seats should discuss first.' }); return; }
+      const rounds = Math.max(1, Math.min(10, Number(body.rounds) || 2));
+      let members = rec.members;
+      if (body.members !== undefined) {
+        const seats = councilSeats(body.members);
+        if (seats.error) { sendJson(res, 400, { error: seats.error }); return; }
+        if (!seats.members.length) { sendJson(res, 400, { error: 'Add at least one seat.' }); return; }
+        members = seats.members;
+      }
+      let folder = rec.folder;
+      if (body.folder !== undefined) {
+        const where = councilFolder(body.folder);
+        if (where.error) { sendJson(res, 400, { error: where.error }); return; }
+        folder = where.folder;
+      }
+      const changed = JSON.stringify(members.map(seatView)) !== JSON.stringify(rec.members.map(seatView)) || folder !== rec.folder;
+      if (changed) {
+        if (rec.council.busy) { sendJson(res, 409, { error: 'The seats are still answering you. Start once they finish, or keep the same seats.' }); return; }
+        rec.members = members;
+        rec.folder = folder;
+        rec.council.configure({ members, folder });
+        pushSse(rec, { type: 'seats_changed', members: members.map(seatView), folder });
+      }
+      startCouncilRun(rec, topic, rounds);
+      sendJson(res, 200, { id: rec.id, status: rec.status });
+      return;
+    }
 
-      rec.done = runCouncil({
-        members,
-        topic,
-        folder,
-        rounds,
-        reportBoard: body.collectiveReport === false ? null : councilBoard,
-        runTurn,
-        signal: controller.signal,
-        getContext: () => ({ topic: rec.discourse.topic, directive: rec.discourse.activeDirective }),
-        waitIfPaused,
-        onEvent: ev => {
-          if (ev.type === 'turn_done') rec.transcript.push(ev);
-          if (ev.type === 'turn_done' || ev.type === 'turn_error') rec.turns.push(ev);
-          pushSse(rec, ev);
-        },
-      }).then(resObj => {
-        rec.status = controller.signal.aborted ? 'stopped' : 'done';
-        rec.transcript = resObj.transcript;
-        pushSse(rec, { type: 'council_done', status: rec.status, transcript: rec.transcript });
-      }).catch(err => {
-        rec.status = 'error';
-        pushSse(rec, { type: 'council_error', error: err.message });
-      });
-
-      sendJson(res, 201, { id, status: rec.status });
+    // The chat box. Plain words go to the seats, who answer in table order
+    // (only the seats named with @ at the start, if any). A command written
+    // as one ("REFRAME: ...", "/split") still works.
+    const councilMsg = p.match(/^\/api\/councils\/([^/]+)\/message$/);
+    if (method === 'POST' && councilMsg) {
+      const rec = councilFor(councilMsg[1]);
+      if (!rec) { sendJson(res, 404, { error: 'Council not found' }); return; }
+      const body = await readJson(req);
+      const raw = String(body.text ?? body.input ?? '').trim();
+      if (!raw) { sendJson(res, 400, { error: 'Type a message first.' }); return; }
+      const cmd = explicitCommand(raw);
+      if (cmd) {
+        const ev = councilCommand(rec, cmd, raw);
+        if (!ev) { sendJson(res, 400, { error: 'Unrecognized discourse command.' }); return; }
+        sendJson(res, 200, ev);
+        return;
+      }
+      const ids = rec.council.members.map(m => m.id);
+      const { to, unknown } = addressedSeats(raw, ids);
+      if (unknown) { sendJson(res, 400, { error: `No seat is named "${unknown}". Seats: ${ids.join(', ')}.` }); return; }
+      rec.council.say(raw, { to });
+      sendJson(res, 202, { ok: true, to, status: rec.status });
       return;
     }
 
@@ -545,6 +670,7 @@ function createAppServer({
           id: rec.id, status: rec.status, topic: rec.topic, folder: rec.folder || '', rounds: rec.rounds,
           members: rec.members, discourse: rec.discourse, transcript: rec.transcript,
           turns: rec.turns, createdAt: rec.createdAt, logFile: rec.logFile, live: true,
+          busy: rec.council.busy, running: rec.council.running, ran: rec.council.ran,
           report: rec.reportBoard ? rec.reportBoard.snapshot() : null,
         });
         return;
@@ -553,7 +679,8 @@ function createAppServer({
       const past = COUNCIL_ID_RE.test(councilGet[1]) ? readCouncilLog(path.join(councilsDir, `${councilGet[1]}.jsonl`)) : null;
       if (!past) { sendJson(res, 404, { error: 'Council not found' }); return; }
       const board = getCouncilReportBoard(past.id);
-      sendJson(res, 200, { ...past, report: board ? board.snapshot() : past.report, logFile: path.join(councilsDir, `${past.id}.jsonl`), live: false });
+      const { events, restore, ...summary } = past;
+      sendJson(res, 200, { ...summary, ran: restore.ran, report: board ? board.snapshot() : past.report, logFile: path.join(councilsDir, `${past.id}.jsonl`), live: false });
       return;
     }
 
@@ -638,24 +765,13 @@ function createAppServer({
 
     const councilCmd = p.match(/^\/api\/councils\/([^/]+)\/command$/);
     if (method === 'POST' && councilCmd) {
-      const rec = councils.get(councilCmd[1]);
+      const rec = councilFor(councilCmd[1]);
       if (!rec) { sendJson(res, 404, { error: 'Council not found' }); return; }
       const body = await readJson(req);
       const raw = String(body.input || '').trim();
-      if (/^\/?RESUME\b/i.test(raw)) {
-        rec.discourse.paused = false;
-        while (rec.pauseWaiters.length) rec.pauseWaiters.shift()();
-        const ev = { type: 'command', name: 'RESUME', systemReply: 'Resumed council.', discourse: rec.discourse };
-        pushSse(rec, ev);
-        sendJson(res, 200, ev);
-        return;
-      }
-      const applied = applyCommand(rec.discourse, raw);
-      if (!applied.parsed) { sendJson(res, 400, { error: 'Unrecognized discourse command.' }); return; }
-      rec.discourse = applied.state;
-      if (!rec.discourse.paused) while (rec.pauseWaiters.length) rec.pauseWaiters.shift()();
-      const ev = { type: 'command', name: applied.parsed.name, systemReply: applied.systemReply, discourse: rec.discourse };
-      pushSse(rec, ev);
+      const parsed = /^\/?RESUME\b/i.test(raw) ? { name: 'RESUME', arg: '', raw } : parseCommand(raw);
+      const ev = parsed && councilCommand(rec, parsed, raw);
+      if (!ev) { sendJson(res, 400, { error: 'Unrecognized discourse command.' }); return; }
       sendJson(res, 200, ev);
       return;
     }
@@ -664,8 +780,8 @@ function createAppServer({
     if (method === 'POST' && councilStop) {
       const rec = councils.get(councilStop[1]);
       if (!rec) { sendJson(res, 404, { error: 'Council not found' }); return; }
-      rec.controller.abort();
       rec.discourse.paused = false;
+      rec.council.stop();
       while (rec.pauseWaiters.length) rec.pauseWaiters.shift()();
       sendJson(res, 200, { ok: true });
       return;
@@ -940,10 +1056,10 @@ function createAppServer({
 
   async function close() {
     const all = [...councils.values(), ...factoryRuns.values()];
-    for (const r of all) r.controller?.abort();
+    for (const r of all) { r.controller?.abort(); r.council?.stop(); }
     // Let aborted runs finish their git cleanup before the store closes and the
     // folders go away, but never hang shutdown on a stuck CLI.
-    const pending = all.map(r => r.done).filter(Boolean);
+    const pending = all.map(r => r.done || r.council?.idle).filter(Boolean);
     if (pending.length) {
       let timer;
       await Promise.race([

@@ -117,3 +117,19 @@ test('collective report: extracts report-patch, applies upserts/removes, respect
   assert.ok(reverted);
   assert.strictEqual(reverted.sections.find(s => s.heading === 'Totals').content, 'Sum=1');
 });
+
+test('chat box: only commands written as commands are commands; @names at the start address seats', () => {
+  const { explicitCommand, addressedSeats } = require('../server/commands');
+  assert.deepStrictEqual(explicitCommand('REFRAME: focus on cost'), { name: 'REFRAME', arg: 'focus on cost', raw: 'REFRAME: focus on cost' });
+  assert.strictEqual(explicitCommand('CLEAR').name, 'CLEAR');
+  assert.strictEqual(explicitCommand('STACK 5').arg, '5');
+  assert.strictEqual(explicitCommand('/split the plan').name, 'SPLIT');
+  assert.strictEqual(explicitCommand('RESUME').name, 'RESUME');
+  for (const plain of ['split this up for me', 'Clear the board', 'Converge please', 'CONVERGE now please', 'Yield to me', 'What do you think?']) {
+    assert.strictEqual(explicitCommand(plain), null, plain);
+  }
+  assert.deepStrictEqual(addressedSeats('@alpha @Beta, what now?', ['alpha', 'beta', 'gamma']), { to: ['alpha', 'beta'], unknown: '' });
+  assert.deepStrictEqual(addressedSeats('what now @alpha', ['alpha']), { to: [], unknown: '' });
+  assert.deepStrictEqual(addressedSeats('@seat-10 hi', ['seat-1', 'seat-10']), { to: ['seat-10'], unknown: '' });
+  assert.deepStrictEqual(addressedSeats('@zed hi', ['alpha']), { to: [], unknown: 'zed' });
+});

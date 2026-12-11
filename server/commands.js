@@ -30,6 +30,42 @@ function parseCommand(input) {
   return { name, arg, raw };
 }
 
+// A message typed in the chat box is a command only when it is written as
+// one on purpose: "/reframe x", or the name in capitals alone, after a colon,
+// or before a number ("CLEAR", "REFRAME: x", "STACK 5"). Everything else is
+// plain conversation for the seats, so "split this up for me" is never
+// mistaken for SPLIT.
+function explicitCommand(input) {
+  const raw = String(input || '').trim();
+  const m = raw.match(/^(\/)?([A-Za-z]+)(\s*:[\s\S]*|\s+\d+\s*|\s+[\s\S]*)?$/);
+  if (!m) return null;
+  const [, slash, word, rest = ''] = m;
+  const name = word.toUpperCase();
+  if (name !== 'RESUME' && !Object.prototype.hasOwnProperty.call(COMMAND_DEFS, name)) return null;
+  if (!slash) {
+    if (word !== name) return null;
+    if (rest && !/^\s*:/.test(rest) && !/^\s+\d+\s*$/.test(rest)) return null;
+  }
+  return { name, arg: rest.replace(/^\s*:?\s*/, '').trim(), raw };
+}
+
+// "@alpha @beta what do you think?" is for alpha and beta. Only names at the
+// start count, matched to the seat names (case-insensitive, longest first so
+// "seat-10" wins over "seat-1"). Returns the seats named, or an unknown name.
+function addressedSeats(text, seatIds) {
+  const to = [];
+  let rest = String(text || '').trimStart();
+  const byLength = [...seatIds].sort((a, b) => b.length - a.length);
+  while (rest.startsWith('@')) {
+    const after = rest.slice(1);
+    const hit = byLength.find(id => after.toLowerCase().startsWith(id.toLowerCase()) && /^($|[\s,:;])/.test(after.slice(id.length)));
+    if (!hit) return { to, unknown: after.split(/[\s,:;]/)[0] };
+    if (!to.includes(hit)) to.push(hit);
+    rest = after.slice(hit.length).replace(/^[\s,:;]+/, '');
+  }
+  return { to, unknown: '' };
+}
+
 function createDiscourseState(topic = '') {
   return {
     topic,
@@ -118,6 +154,8 @@ module.exports = {
   COMMAND_DEFS,
   SELF_PERSONA_DIRECTIVE,
   parseCommand,
+  explicitCommand,
+  addressedSeats,
   createDiscourseState,
   applyCommand,
   resolveMemberPersona,
