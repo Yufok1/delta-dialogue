@@ -870,3 +870,26 @@ test('when one builder fails, the other\'s passing work is kept, and a retry bui
   const moved = await run({ fixMul: true, retryFrom: { ...first.retry, baseSha: '0'.repeat(40) } });
   assert.strictEqual(moved.status, 'base_moved');
 });
+
+test('uncommitted changes in the source repo are named at the start, since the agents build without them', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-dirty-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
+  const sourceRepo = path.join(root, 'source');
+  fs.mkdirSync(sourceRepo);
+  createTestRepo(sourceRepo);
+  fs.writeFileSync(path.join(sourceRepo, 'src', 'add.js'), 'exports.add = (a, b) => a + b; // not committed\n');
+  fs.writeFileSync(path.join(sourceRepo, 'notes.txt'), 'untracked files are not a problem\n');
+  const events = [];
+  const result = await runFactoryGoal({
+    goal: 'Fix add', sourceRepo, factoryDir: path.join(root, 'factory'),
+    verifyCmd: 'node test/math.test.js',
+    builders: [{ id: 'b1', provider: 'agy' }],
+    onEvent: ev => events.push(ev),
+    runTurn: async () => ({ ok: true, text: JSON.stringify({ status: 'SPEC_CONFLICT', reason: 'stop here' }) }),
+  });
+  assert.strictEqual(result.status, 'spec_conflict');
+  const dirty = events.find(e => e.type === 'source_dirty');
+  assert.ok(dirty, 'warned');
+  assert.deepStrictEqual(dirty.files, ['src/add.js']);
+  assert.ok(events.indexOf(dirty) < events.findIndex(e => e.type === 'stage' && e.stage === 'planner'));
+});

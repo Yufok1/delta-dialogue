@@ -556,6 +556,15 @@ async function branchExists(factoryRepo, branch) {
   return (await git(factoryRepo, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`])).ok;
 }
 
+// Tracked files with changes nobody has committed in the source repo. A run
+// builds on the last commit, so agents never see these changes, and the
+// approval refuses to merge until they are committed or stashed.
+async function uncommittedChanges(sourceRepo) {
+  const r = await git(path.resolve(sourceRepo), ['status', '--porcelain', '--untracked-files=no']);
+  if (!r.ok) return [];
+  return r.stdout.split(/\r?\n/).filter(Boolean).map(l => l.slice(3));
+}
+
 // The commit a branch points at, or '' when there is no such branch.
 async function branchHead(factoryRepo, branch) {
   if (!branch || !fs.existsSync(path.join(factoryRepo, '.git'))) return '';
@@ -627,6 +636,7 @@ async function sweepOrphans({ factoryDir, workDir = factoryDir, keepWorktrees = 
 module.exports = {
   branchExists,
   branchHead,
+  uncommittedChanges,
   sweepOrphans,
   PROTECTED_PATTERNS,
   matchGlob,

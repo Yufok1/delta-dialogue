@@ -28,6 +28,7 @@ const {
   prepareMergeCandidate,
   squashMergeToSource,
   branchHead,
+  uncommittedChanges,
 } = require('./worktrees');
 const path = require('path');
 const { inheritedContext } = require('../providers/workspace');
@@ -559,6 +560,9 @@ async function runFactoryGoal({
     clone = await ensureFactoryClone({ sourceRepo, factoryDir });
     workDir = path.resolve(workDir || clone.factoryDir);
     emit('clone_ready', { factoryRepo: clone.factoryRepo, baseBranch: clone.baseBranch, baseSha: clone.baseSha, workDir });
+    // Said now, not first at approval after all the agents' work.
+    const dirty = await uncommittedChanges(sourceRepo);
+    if (dirty.length) emit('source_dirty', { baseSha: clone.baseSha, files: dirty });
     // Instruction files above the work folder reach every agent as hidden
     // context (the repo's own AGENTS.md inside a worktree is meant for them).
     const inherited = inheritedContext(workDir);
