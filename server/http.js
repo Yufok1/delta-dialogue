@@ -208,7 +208,9 @@ function detectVerifyCmd(repoDir) {
   try {
     const testsDir = path.join(repoDir, 'tests');
     if (fs.existsSync(testsDir) && fs.statSync(testsDir).isDirectory()) {
-      const luaTests = fs.readdirSync(testsDir).filter(f => f.endsWith('.lua')).sort();
+      // Only plain file names go into a command line: a name with spaces or
+      // shell characters would run as something else.
+      const luaTests = fs.readdirSync(testsDir).filter(f => /^[\w.-]+\.lua$/.test(f)).sort();
       if (luaTests.length) return `nvim --headless -u NONE -i NONE -n -l tests/${luaTests[0]}`;
     }
   } catch {}

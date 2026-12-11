@@ -401,6 +401,10 @@ test('http factory detect: suggests the install command a repo needs, from the l
     assert.strictEqual(bare.setupCmd, '');
     assert.strictEqual(bare.verifyCmd, 'npm test');
     assert.strictEqual((await detect(make('py', { 'pyproject.toml': '' }))).setupCmd, '');
+    // A Lua test file name goes into the command only if it is a plain name.
+    fs.mkdirSync(path.join(root, 'lua', 'tests'), { recursive: true });
+    const lua = make('lua', { 'tests/a b;touch x.lua': '', 'tests/run.lua': '' });
+    assert.strictEqual((await detect(lua)).verifyCmd, 'nvim --headless -u NONE -i NONE -n -l tests/run.lua');
   } finally {
     await app.close();
     try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch {}
