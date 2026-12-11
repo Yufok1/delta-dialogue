@@ -677,6 +677,8 @@
     else if (ev.type === 'verify_gate') appendFactoryLog(`[gate:${ev.taskId}] ${ev.cmd} -> ${ev.ok ? 'PASS' : 'FAIL'}${ev.ok || !ev.output ? '' : `\n${ev.output}`}`);
     else if (ev.type === 'agent_turn_error') { state.liveStreams.delete(ev.agentId); appendFactoryLog(`!!! [${ev.role}:${ev.provider}${ev.model ? `/${ev.model}` : ''}] ${ev.kind}: ${ev.text}${ev.quota?.reason ? ` (${ev.quota.reason})` : ''}`); }
     else if (ev.type === 'clone_ready') appendFactoryLog(`[clone] ${ev.baseBranch} @ ${ev.baseSha}`);
+    else if (ev.type === 'verify_combined') appendFactoryLog(`[gate:${ev.taskId}] no check of its own; checked with ${ev.cmd} on all tasks combined`);
+    else if (ev.type === 'combined_retry') appendFactoryLog(`[merge_queue] ${ev.cmd} failed on the combined result; another attempt for ${ev.taskIds.join(', ')}`);
     else if (ev.type === 'merge_gate') appendFactoryLog(`[merge_queue] ${ev.cmd} -> ${ev.ok ? 'PASS' : ev.conflict ? 'CONFLICT' : ev.empty ? 'NO CHANGES' : 'FAIL'}${ev.ok || !ev.output ? '' : `\n${ev.output}`}`);
     else if (ev.type === 'review_complete') appendFactoryLog(`[blind_review${ev.ok === false ? ' NOT COMPLETED' : ''}] blocking=${ev.blockingCount} · ${ev.summary}`);
     else if (ev.type === 'quota_fallback') { appendFactoryLog(`[quota fallback] ${ev.role} switched ${ev.fromProvider} -> ${ev.toProvider}: ${ev.reason}`); }

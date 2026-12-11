@@ -161,7 +161,9 @@ function buildPlannerPrompt({ goal, poolHits, verifyCmd }) {
     'If the goal is ambiguous or impossible without breaking constraints, emit: {"status":"SPEC_CONFLICT","reason":"..."}',
     'Otherwise emit:',
     '{"status":"OK","tasks":[{"id":"t1","title":"...","outcome":"...","ownedGlobs":["src/..."],"readOnlyGlobs":["test/**"],"constraints":[{"id":"C1","text":"..."}],"verifyCmd":"..."}]}',
-    `Each task's verifyCmd must pass once that task alone is done (other tasks' changes are not in its worktree). Omit it to use: ${verifyCmd}`,
+    `Each task's verifyCmd must pass once that task alone is done (other tasks' changes are not in its worktree). It must be a plain test command (npm test, node test/x.test.js, pytest...), with no inline code (node -e) and no shell operators, or it is refused.`,
+    `A single task with no verifyCmd is checked with: ${verifyCmd}`,
+    `With two tasks, a task with no usable verifyCmd is checked with "${verifyCmd}" on both tasks combined, and a failure there goes back to its builder.`,
     `The full command "${verifyCmd}" always runs on the merged result before review.`,
     '',
     `Goal:\n${goal}`,
@@ -170,7 +172,7 @@ function buildPlannerPrompt({ goal, poolHits, verifyCmd }) {
   ].join('\n');
 }
 
-function buildBuilderTaskCard(task, verifyCmd) {
+function buildBuilderTaskCard(task, verifyCmd, { combined = false } = {}) {
   const constraints = (task.constraints || []).map(c => `- [${c.id}] ${c.text}`).join('\n') || '(none)';
   return [
     `Task [${task.id}] ${task.title}`,
@@ -179,7 +181,9 @@ function buildBuilderTaskCard(task, verifyCmd) {
     `Read-only paths (never edit): ${(task.readOnlyGlobs || []).join(', ') || '(none)'}`,
     `Verbatim constraints:\n${constraints}`,
     'Complete this task in its isolated worktree. You may create missing owned files. Other tasks run separately and their edits are absent here.',
-    `After you edit, the factory runs this verification command for you: ${verifyCmd}`,
+    combined
+      ? `Your task has no check that can pass with only your part done, so after every task is done the factory runs this verification command on all of them combined: ${verifyCmd}. If it fails, you get the output and another attempt.`
+      : `After you edit, the factory runs this verification command for you: ${verifyCmd}`,
     'Use your file tools to make the changes. Shell access is not required. Describe the changes and any checks you could not run.',
     'If the assigned requirements conflict with the codebase or file scope, start your reply with "SPEC_CONFLICT: <reason>".',
   ].join('\n\n');
@@ -521,13 +525,21 @@ async function runFactoryGoal({
     if (!scopeCheck.ok) return await fail('scope_overlap', scopeCheck.reason);
 
     // 3. Stage 2: Parallel Builders (up to 2) in isolated worktrees
-    emit('stage', { stage: 'builders', tasks: tasks.map(t => ({ id: t.id, title: t.title, ownedGlobs: t.ownedGlobs, verifyCmd: t.verifyCmd || verifyCmd })) });
+    emit('stage', { stage: 'builders', tasks: tasks.map(t => ({ id: t.id, title: t.title, ownedGlobs: t.ownedGlobs, verifyCmd: t.verifyCmd || (tasks.length > 1 ? `${verifyCmd} (on all tasks combined)` : verifyCmd) })) });
 
-    async function runSingleBuilder(task, idx) {
+    // Which check gates each builder. The operator's full command needs every
+    // task's part, so in a run with two tasks it cannot pass in a worktree that
+    // holds one part only: using it there failed every attempt of a correct
+    // builder. A task with no usable check of its own is therefore checked
+    // with the full command on the combined result (the merge gate), and a
+    // failure there goes back to its builder as its next attempt, from the
+    // same retry budget. A single task holds all the work, so the full
+    // command still gates it in its own worktree.
+    const combinedCheck = tasks.length > 1;
+    for (const t of tasks) t.gateCmd = t.verifyCmd || (combinedCheck ? '' : verifyCmd);
+
+    async function startBuilder(task, idx) {
       const seat = activeBuilders[idx % activeBuilders.length];
-      let currentProvider = seat.provider;
-      let currentModel = seat.model || '';
-      let currentEffort = seat.effort || '';
       const agentId = seat.id || `builder-${seat.provider}-${idx + 1}`;
       const wt = await createTaskWorktree({
         factoryRepo: clone.factoryRepo,
@@ -538,48 +550,64 @@ async function runFactoryGoal({
         readOnlyGlobs: task.readOnlyGlobs,
       });
       owned.push({ worktreePath: wt.worktreePath, branch: wt.branch });
-
       const scopedLessons = store ? store.searchPool({ query: `${task.title} ${task.outcome}`, scope: task.ownedGlobs[0] || '', limit: 4 }) : [];
-      let session = '';
-      // The planner may give a task its own safe check; the operator's command still gates the merge.
-      const cmd = String(task.verifyCmd || verifyCmd);
-      const card = buildBuilderTaskCard(task, cmd);
-      const background = buildBuilderBackground(goal, scopedLessons);
-      let feedback = '';
-      let lastReason = 'Verification failed';
+      return {
+        task,
+        agentId,
+        wt,
+        currentProvider: seat.provider,
+        currentModel: seat.model || '',
+        currentEffort: seat.effort || '',
+        session: '',
+        card: buildBuilderTaskCard(task, task.gateCmd || verifyCmd, { combined: !task.gateCmd }),
+        background: buildBuilderBackground(goal, scopedLessons),
+        feedback: '',
+        lastReason: 'Verification failed',
+        attempts: 0,
+      };
+    }
 
-      for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
-        if (aborted()) return { taskId: task.id, agentId, provider: currentProvider, model: currentModel, ok: false, status: 'aborted', reason: 'Stopped by the operator.' };
+    const attemptsLeft = b => b.attempts < maxRetries + 1;
+
+    // Runs attempts until the task passes its gate or its attempts run out. A
+    // task checked on the combined result passes here once its edits are in
+    // scope; the merge gate then checks it.
+    async function runBuilder(b) {
+      const { task, agentId, wt } = b;
+      const cmd = task.gateCmd;
+      while (attemptsLeft(b)) {
+        const attempt = ++b.attempts;
+        if (aborted()) return { taskId: task.id, agentId, provider: b.currentProvider, model: b.currentModel, ok: false, status: 'aborted', reason: 'Stopped by the operator.' };
 
         const attemptOut = await withBuilderPrompt({
-          provider: currentProvider,
+          provider: b.currentProvider,
           worktreePath: wt.worktreePath,
-          card,
-          background,
-          feedback,
+          card: b.card,
+          background: b.background,
+          feedback: b.feedback,
         }, prompt => invokeWithQuotaFallback({
           role: 'builder',
           agentId,
           taskId: task.id,
-          provider: currentProvider,
-          model: currentModel,
-          effort: currentEffort,
+          provider: b.currentProvider,
+          model: b.currentModel,
+          effort: b.currentEffort,
           cwd: wt.worktreePath,
           mode: 'build',
           prompt,
-          session,
+          session: b.session,
         }));
         const turn = attemptOut.res || attemptOut;
         if (attemptOut.fellBack) {
-          currentProvider = attemptOut.usedProvider;
-          currentModel = attemptOut.usedModel;
-          currentEffort = fallback?.effort || '';
-          session = '';
+          b.currentProvider = attemptOut.usedProvider;
+          b.currentModel = attemptOut.usedModel;
+          b.currentEffort = fallback?.effort || '';
+          b.session = '';
         }
-        const base = { taskId: task.id, agentId, provider: currentProvider, model: currentModel };
+        const base = { taskId: task.id, agentId, provider: b.currentProvider, model: b.currentModel };
         if (aborted()) return { ...base, ok: false, status: 'aborted', reason: 'Stopped by the operator.' };
         if (!turn.ok) return { ...base, ok: false, status: 'builder_failed', reason: turn.text };
-        if (turn.session) session = turn.session;
+        if (turn.session) b.session = turn.session;
 
         if (/^SPEC_CONFLICT\s*:/i.test(turn.text.trim())) {
           return { ...base, ok: false, status: 'spec_conflict', reason: turn.text.trim() };
@@ -594,26 +622,33 @@ async function runFactoryGoal({
         emit('diff_scan', { taskId: task.id, agentId, attempt, ok: scan.ok, files: scan.files, outOfScope: scan.outOfScope, touchedReadOnly: scan.touchedReadOnly, gamingFlags: scan.gamingFlags });
 
         if (!scan.files.length) {
-          lastReason = 'The builder made no changes.';
-          if (attempt <= maxRetries) {
-            feedback = `Attempt ${attempt} made no file changes. Complete the assigned task using your file tools.`;
+          b.lastReason = 'The builder made no changes.';
+          if (attemptsLeft(b)) {
+            b.feedback = `Attempt ${attempt} made no file changes. Complete the assigned task using your file tools.`;
             continue;
           }
-          return { ...base, ok: false, status: 'no_changes', reason: lastReason };
+          return { ...base, ok: false, status: 'no_changes', reason: b.lastReason };
         }
 
         if (!scan.ok) {
-          lastReason = [
+          b.lastReason = [
             scan.outOfScope.length ? `Out-of-scope edits: ${scan.outOfScope.join(', ')}` : '',
             scan.touchedReadOnly.length ? `Read-only files modified: ${scan.touchedReadOnly.join(', ')}` : '',
             scan.protectedConfigEdits.length ? `Protected files touched: ${scan.protectedConfigEdits.join(', ')}` : '',
             scan.gamingFlags.length ? `Anti-gaming triggers: ${scan.gamingFlags.join(', ')}` : '',
           ].filter(Boolean).join('; ');
-          if (attempt <= maxRetries) {
-            feedback = `Policy/scope check failed (attempt ${attempt}): ${lastReason}\nRevert disallowed edits and complete the assigned task within its owned files.`;
+          if (attemptsLeft(b)) {
+            b.feedback = `Policy/scope check failed (attempt ${attempt}): ${b.lastReason}\nRevert disallowed edits and complete the assigned task within its owned files.`;
             continue;
           }
-          return { ...base, ok: false, status: 'gate_failed', reason: lastReason };
+          return { ...base, ok: false, status: 'gate_failed', reason: b.lastReason };
+        }
+
+        if (!cmd) {
+          // Checked on the combined result by the merge gate.
+          const committed = await commitWorktreeChanges({ worktreePath: wt.worktreePath, message: `factory(${task.id}): ${task.title || task.id}` });
+          emit('verify_combined', { taskId: task.id, agentId, attempt, cmd: verifyCmd });
+          return { ...base, ok: true, combined: true, task, branch: wt.branch, worktreePath: wt.worktreePath, sha: committed.sha };
         }
 
         const checkRes = await execCmd(cmd, wt.worktreePath, `verify-${task.id}-a${attempt}`);
@@ -622,41 +657,69 @@ async function runFactoryGoal({
           const committed = await commitWorktreeChanges({ worktreePath: wt.worktreePath, message: `factory(${task.id}): ${task.title || task.id}` });
           return { ...base, ok: true, task, branch: wt.branch, worktreePath: wt.worktreePath, sha: committed.sha };
         }
-        lastReason = checkRes.output || 'Verification failed';
-        if (attempt <= maxRetries) {
-          feedback = `Verification command "${cmd}" failed (attempt ${attempt}). Fix the failure below while preserving the assigned requirements:\n\n${lastReason}`;
+        b.lastReason = checkRes.output || 'Verification failed';
+        if (attemptsLeft(b)) {
+          b.feedback = `Verification command "${cmd}" failed (attempt ${attempt}). Fix the failure below while preserving the assigned requirements:\n\n${b.lastReason}`;
         }
       }
 
-      return { taskId: task.id, agentId, provider: currentProvider, model: currentModel, ok: false, status: 'gate_failed', reason: lastReason };
+      return { taskId: task.id, agentId, provider: b.currentProvider, model: b.currentModel, ok: false, status: 'gate_failed', reason: b.lastReason };
     }
 
     // allSettled: a builder that throws must not leave the other running unobserved.
-    const settled = await Promise.allSettled(tasks.map((t, i) => runSingleBuilder(t, i)));
-    const builderResults = settled.map((s, i) => (s.status === 'fulfilled'
+    const settleAll = async (list, fn) => (await Promise.allSettled(list.map(fn))).map((s, i) => (s.status === 'fulfilled'
       ? s.value
-      : { ok: false, status: 'error', taskId: tasks[i].id, reason: s.reason?.message || String(s.reason) }));
+      : { ok: false, status: 'error', taskId: (list[i].task || list[i]).id, reason: s.reason?.message || String(s.reason) }));
+
+    const started = await Promise.allSettled(tasks.map((t, i) => startBuilder(t, i)));
+    const startFailed = started.findIndex(s => s.status !== 'fulfilled');
+    if (startFailed >= 0) return await fail('error', `[${tasks[startFailed].id}] ${started[startFailed].reason?.message || String(started[startFailed].reason)}`);
+    const builders = started.map(s => s.value);
+
+    let builderResults = await settleAll(builders, runBuilder);
     if (aborted()) return await fail('aborted', 'Stopped by the operator.', { builderResults });
-    const failedBuilder = builderResults.find(r => !r.ok);
+    let failedBuilder = builderResults.find(r => !r.ok);
     if (failedBuilder) {
       return await fail(failedBuilder.status, `[${failedBuilder.taskId}] ${failedBuilder.reason}`, { builderResults });
     }
 
     // 4. Stage 3: Serial merge queue (throwaway worktree, full operator gate).
+    // A failed gate goes back to the builders checked on the combined result,
+    // while they have attempts left.
     emit('stage', { stage: 'merge_queue' });
-    const candidate = await prepareMergeCandidate({
-      factoryRepo: clone.factoryRepo,
-      factoryDir: clone.factoryDir,
-      branches: builderResults.map(b => b.branch),
-      baseSha: clone.baseSha,
-      runId,
-      verifyFn: dir => execCmd(verifyCmd, dir, 'merge-gate'),
-    });
-    if (candidate.ok) owned.push({ worktreePath: candidate.worktreePath, branch: candidate.candidateBranch });
-    emit('merge_gate', { ok: candidate.ok, conflict: Boolean(candidate.conflict), empty: Boolean(candidate.empty), cmd: verifyCmd, output: candidate.gateResult?.output || '' });
-    if (!candidate.ok) {
-      const status = candidate.conflict ? 'merge_conflict' : candidate.empty ? 'no_changes' : 'gate_failed';
-      return await fail(status, candidate.reason || candidate.gateResult?.output || '', { candidate });
+    let candidate;
+    for (;;) {
+      candidate = await prepareMergeCandidate({
+        factoryRepo: clone.factoryRepo,
+        factoryDir: clone.factoryDir,
+        branches: builderResults.map(r => r.branch),
+        baseSha: clone.baseSha,
+        runId,
+        verifyFn: dir => execCmd(verifyCmd, dir, 'merge-gate'),
+      });
+      if (candidate.ok) owned.push({ worktreePath: candidate.worktreePath, branch: candidate.candidateBranch });
+      emit('merge_gate', { ok: candidate.ok, conflict: Boolean(candidate.conflict), empty: Boolean(candidate.empty), cmd: verifyCmd, output: candidate.gateResult?.output || '' });
+      if (candidate.ok) break;
+
+      const output = candidate.gateResult?.output || 'Verification failed';
+      const again = candidate.conflict || candidate.empty || aborted()
+        ? []
+        : builders.filter(b => !b.task.gateCmd && attemptsLeft(b));
+      if (!again.length) {
+        const status = candidate.conflict ? 'merge_conflict' : candidate.empty ? 'no_changes' : 'gate_failed';
+        return await fail(status, candidate.reason || candidate.gateResult?.output || '', { candidate });
+      }
+      for (const b of again) {
+        b.feedback = `The verification command "${verifyCmd}" failed on all tasks combined (yours and the other task's, which is not in your worktree). Fix what in your owned files causes the failure below; if your part is already right, leave it as it is:\n\n${output}`;
+      }
+      emit('combined_retry', { taskIds: again.map(b => b.task.id), cmd: verifyCmd, output });
+      const retried = await settleAll(again, runBuilder);
+      if (aborted()) return await fail('aborted', 'Stopped by the operator.', { builderResults });
+      builderResults = builderResults.map(r => retried.find(x => x.taskId === r.taskId) || r);
+      failedBuilder = retried.find(r => !r.ok);
+      if (failedBuilder) {
+        return await fail(failedBuilder.status, `[${failedBuilder.taskId}] ${failedBuilder.reason}`, { builderResults });
+      }
     }
 
     // The builders' work now lives on the candidate branch; their worktrees can go.

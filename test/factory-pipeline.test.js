@@ -22,9 +22,6 @@ function createTestRepo(dir) {
     path.join(dir, 'test', 'math.test.js'),
     'const assert = require("assert");\nconst { add } = require("../src/add");\nconst { mul } = require("../src/mul");\nassert.strictEqual(add(2, 3), 5);\nassert.strictEqual(mul(2, 3), 6);\n'
   );
-  // One check per task, so each builder's own fix can pass on its own.
-  fs.writeFileSync(path.join(dir, 'test', 'add.test.js'), 'const assert = require("assert");\nassert.strictEqual(require("../src/add").add(2, 3), 5);\n');
-  fs.writeFileSync(path.join(dir, 'test', 'mul.test.js'), 'const assert = require("assert");\nassert.strictEqual(require("../src/mul").mul(2, 3), 6);\n');
   run(['init', '-b', 'main']);
   run(['config', 'user.name', 'Test']);
   run(['config', 'user.email', 'test@local']);
@@ -55,8 +52,8 @@ test('pipeline: Milestone v0.1 end-to-end (planner -> 2 parallel builders w/ ret
         text: JSON.stringify({
           status: 'OK',
           tasks: [
-            { id: 't-add', title: 'Fix add', outcome: 'add returns a + b', ownedGlobs: ['src/add.js'], readOnlyGlobs: ['test/**'], constraints: [{ id: 'C1', text: 'Keep exports.add signature' }], verifyCmd: 'node test/add.test.js' },
-            { id: 't-mul', title: 'Fix mul', outcome: 'mul returns a * b', ownedGlobs: ['src/mul.js'], readOnlyGlobs: ['test/**'], constraints: [{ id: 'C2', text: 'Keep exports.mul signature' }], verifyCmd: 'node test/mul.test.js' },
+            { id: 't-add', title: 'Fix add', outcome: 'add returns a + b', ownedGlobs: ['src/add.js'], readOnlyGlobs: ['test/**'], constraints: [{ id: 'C1', text: 'Keep exports.add signature' }], verifyCmd: 'node -e "require(\'./src/add\').add(2,3)===5||process.exit(1)"' },
+            { id: 't-mul', title: 'Fix mul', outcome: 'mul returns a * b', ownedGlobs: ['src/mul.js'], readOnlyGlobs: ['test/**'], constraints: [{ id: 'C2', text: 'Keep exports.mul signature' }], verifyCmd: 'node -e "require(\'./src/mul\').mul(2,3)===6||process.exit(1)"' },
           ],
         }),
       };
@@ -93,7 +90,7 @@ test('pipeline: Milestone v0.1 end-to-end (planner -> 2 parallel builders w/ ret
         text: JSON.stringify({
           summary: 'Clean fixes',
           findings: [
-            { severity: 'medium', blocking: true, file: 'src/add.js', summary: 'Suspicious check', reproCmd: 'node test/add.test.js' },
+            { severity: 'medium', blocking: true, file: 'src/add.js', summary: 'Suspicious check', reproCmd: 'node -e "require(\'./src/add\').add(2,3)===5||process.exit(1)"' },
           ],
         }),
       };
@@ -115,8 +112,6 @@ test('pipeline: Milestone v0.1 end-to-end (planner -> 2 parallel builders w/ ret
   });
 
   assert.strictEqual(result.status, 'awaiting_approval');
-  // Each task's own check is a plain test file, which the command guard allows.
-  assert.deepStrictEqual(events.filter(e => e.type === 'command_rejected'), []);
   assert.strictEqual(agyAttempts, 2);
   // Non-failing reproCmd was downgraded from blocking=true to blocking=false.
   assert.strictEqual(result.review.findings[0].blocking, false);
@@ -407,4 +402,69 @@ test('pipeline security & resilience: validateShellCommand, quota fallback retry
   await res.cleanup();
   store.close();
   fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+});
+
+// Two tasks with no check of their own: each is checked with the operator's
+// full command on both parts combined, and a failure there comes back to the
+// builders as their next attempt, from the same retry budget.
+async function runTwoTasksNoOwnCheck({ fixAddOnAttempt }) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-combined-'));
+  const sourceRepo = path.join(root, 'source');
+  const factoryDir = path.join(root, 'factory');
+  fs.mkdirSync(sourceRepo);
+  createTestRepo(sourceRepo);
+  const store = createFactoryStore({ dir: factoryDir });
+  const events = [];
+  const attempts = { agy: 0, codex: 0 };
+  const cards = [];
+  const res = await runFactoryGoal({
+    goal: 'Fix add and mul',
+    sourceRepo,
+    factoryDir,
+    verifyCmd: 'node test/math.test.js',
+    builders: [{ id: 'b-agy', provider: 'agy', model: '' }, { id: 'b-codex', provider: 'codex', model: '' }],
+    reviewer: { provider: 'claude', model: '' },
+    maxRetries: 2,
+    store,
+    onEvent: ev => events.push(ev),
+    runTurn: async ({ provider, cwd, prompt }) => {
+      if (prompt.includes('Milestone v0.1 Planner')) {
+        return { ok: true, kind: 'ok', ms: 1, text: JSON.stringify({ status: 'OK', tasks: [
+          { id: 't-add', title: 'Fix add', outcome: 'a + b', ownedGlobs: ['src/add.js'], readOnlyGlobs: ['test/**'], constraints: [] },
+          { id: 't-mul', title: 'Fix mul', outcome: 'a * b', ownedGlobs: ['src/mul.js'], readOnlyGlobs: ['test/**'], constraints: [] },
+        ] }) };
+      }
+      if (prompt.includes('blind independent code Reviewer')) return { ok: true, kind: 'ok', ms: 1, text: JSON.stringify({ summary: 'ok', findings: [] }) };
+      attempts[provider]++;
+      cards.push(prompt);
+      if (provider === 'agy') {
+        const right = fixAddOnAttempt && attempts.agy >= fixAddOnAttempt;
+        fs.writeFileSync(path.join(cwd, 'src', 'add.js'), right ? 'exports.add = (a, b) => a + b;\n' : 'exports.add = (a, b) => a + b + 1;\n');
+      } else {
+        fs.writeFileSync(path.join(cwd, 'src', 'mul.js'), 'exports.mul = (a, b) => a * b;\n');
+      }
+      return { ok: true, kind: 'ok', ms: 1, text: 'edited' };
+    },
+  });
+  return { res, events, attempts, cards, done: async () => { await res.cleanup?.(); store.close(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } };
+}
+
+test('two tasks with no check of their own are checked combined, and a combined failure goes back to the builders', async () => {
+  const r = await runTwoTasksNoOwnCheck({ fixAddOnAttempt: 2 });
+  assert.strictEqual(r.res.status, 'awaiting_approval', r.res.reason);
+  // The full suite never ran in a worktree holding only one task's part.
+  assert.deepStrictEqual(r.events.filter(e => e.type === 'verify_gate'), []);
+  assert.strictEqual(r.events.filter(e => e.type === 'combined_retry').length, 1);
+  assert.deepStrictEqual(r.attempts, { agy: 2, codex: 2 });
+  assert.match(r.cards[0], /on all of them combined: node test\/math\.test\.js/);
+  assert.match(r.cards.at(-1), /failed on all tasks combined/);
+  await r.done();
+});
+
+test('combined retries stop when the builders\' attempts run out', async () => {
+  const r = await runTwoTasksNoOwnCheck({ fixAddOnAttempt: 0 });
+  assert.strictEqual(r.res.status, 'gate_failed');
+  assert.deepStrictEqual(r.attempts, { agy: 3, codex: 3 });
+  assert.strictEqual(r.events.filter(e => e.type === 'combined_retry').length, 2);
+  await r.done();
 });
