@@ -406,3 +406,36 @@ test('http factory detect: suggests the install command a repo needs, from the l
     try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch {}
   }
 });
+
+test('http factory run: a blank test command is looked up, and running with none needs "No tests"', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-notests-http-'));
+  const sourceRepo = path.join(root, 'source');
+  fs.mkdirSync(sourceRepo);
+  initRepo(sourceRepo);
+  const app = createAppServer({
+    factoryDir: path.join(root, 'factory'),
+    reportsDir: path.join(root, 'reports'),
+    councilsDir: path.join(root, 'councils'),
+    workhorseLogPath: path.join(root, 'live.log'),
+    runTurn: async () => ({ ok: false, kind: 'error', ms: 1, text: 'not needed' }),
+  });
+  const { url } = await app.start({ port: 0 });
+  const post = body => fetch(`${url}/api/factory/runs`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  try {
+    const refused = await post({ goal: 'x', sourceRepo, verifyCmd: '' });
+    assert.strictEqual(refused.status, 400);
+    assert.match((await refused.json()).error, /No tests/);
+    const started = await post({ goal: 'x', sourceRepo, verifyCmd: '', noTests: true });
+    assert.strictEqual(started.status, 201);
+    const { runId } = await started.json();
+    const run = await waitFor(async () => {
+      const r = await fetch(`${url}/api/factory/runs/${runId}`).then(res => res.json());
+      return r.status !== 'running' ? r : null;
+    }, 30000);
+    assert.strictEqual(run.noTests, true);
+    assert.strictEqual(run.verifyCmd, '');
+  } finally {
+    await app.close();
+    try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch {}
+  }
+});

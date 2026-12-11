@@ -711,6 +711,7 @@
       gate.classList.remove('hidden');
       $('merge-meta').textContent = `${run.candidate.candidateBranch} (${run.candidate.headSha || ''})`;
       $('merge-diff').textContent = run.candidate.diff || '(empty diff)';
+      $('merge-notests').classList.toggle('hidden', run.noTests !== true);
       $('merge-msg').value = `factory: ${run.goal}`;
       const revRoot = $('merge-review');
       revRoot.innerHTML = `<div class="help"><strong>Blind Review:</strong> ${esc(run.review?.summary || 'No comments')}</div>`;
@@ -763,6 +764,8 @@
     else if (ev.type === 'clone_ready') appendFactoryLog(`[clone] ${ev.baseBranch} @ ${ev.baseSha}`);
     else if (ev.type === 'verify_combined') appendFactoryLog(`[gate:${ev.taskId}] no check of its own; checked with ${ev.cmd} on all tasks combined`);
     else if (ev.type === 'combined_retry') appendFactoryLog(`[merge_queue] ${ev.cmd} failed on the combined result; another attempt for ${ev.taskIds.join(', ')}`);
+    else if (ev.type === 'verify_skipped') appendFactoryLog(`[gate:${ev.taskId}] no test command; nothing was run`);
+    else if (ev.type === 'merge_gate' && ev.noTests && ev.ok) appendFactoryLog('[merge_queue] merged; no test command, so nothing was run');
     else if (ev.type === 'merge_gate') appendFactoryLog(`[merge_queue] ${ev.cmd} -> ${ev.ok ? 'PASS' : ev.conflict ? 'CONFLICT' : ev.empty ? 'NO CHANGES' : 'FAIL'}${ev.ok || !ev.output ? '' : `\n${ev.output}`}`);
     else if (ev.type === 'review_complete') appendFactoryLog(`[blind_review${ev.ok === false ? ' NOT COMPLETED' : ''}] blocking=${ev.blockingCount} · ${ev.summary}`);
     else if (ev.type === 'quota_fallback') { appendFactoryLog(`[quota fallback] ${ev.role} switched ${ev.fromProvider} -> ${ev.toProvider}: ${ev.reason}`); }
@@ -797,10 +800,17 @@
     try { localStorage.setItem(FACTORY_PREFS_KEY, JSON.stringify(all)); } catch {}
   };
 
+  function setNoTests(on) {
+    $('f-notests').checked = on;
+    $('f-verify').disabled = on;
+  }
+  $('f-notests').addEventListener('change', () => setNoTests($('f-notests').checked));
+
   async function syncRepoDefaults(repo) {
     const clean = String(repo || '').trim();
     if (!clean) return;
     const saved = loadRepoPrefs()[clean];
+    setNoTests(saved?.noTests === true);
     if (saved) {
       if (saved.privacyTier) $('f-privacy').value = saved.privacyTier;
       if (saved.verifyCmd !== undefined) $('f-verify').value = saved.verifyCmd;
@@ -809,7 +819,7 @@
     }
     try {
       const { verifyCmd, setupCmd } = await api(`/api/factory/detect?repo=${encodeURIComponent(clean)}`);
-      if (verifyCmd && saved?.verifyCmd === undefined) $('f-verify').value = verifyCmd;
+      if (saved?.verifyCmd === undefined) $('f-verify').value = verifyCmd || '';
       if (saved?.setupCmd === undefined) $('f-setup').value = setupCmd || '';
     } catch {}
   }
@@ -830,6 +840,7 @@
       privacyTier: $('f-privacy').value,
       verifyCmd: $('f-verify').value,
       setupCmd: $('f-setup').value,
+      noTests: $('f-notests').checked,
     });
     try {
       const { runId } = await api('/api/factory/runs', {
@@ -840,6 +851,7 @@
           privacyTier: $('f-privacy').value,
           verifyCmd: $('f-verify').value,
           setupCmd: $('f-setup').value,
+          noTests: $('f-notests').checked,
           planner: mkSeat('planner', 'f-planner'),
           builders,
           reviewer: $('f-rev').value === 'auto' ? null : mkSeat('reviewer', 'f-rev'),

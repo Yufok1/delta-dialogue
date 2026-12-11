@@ -610,3 +610,45 @@ test('the setup command installs dependencies in every fresh worktree before tes
   assert.strictEqual(failed.status, 'setup_failed');
   assert.match(failed.reason, /lock file out of date/);
 });
+
+test('a run with no test command runs no gate, and says so to the builders, the reviewer and the approval screen', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-notests-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
+  const sourceRepo = path.join(root, 'source');
+  fs.mkdirSync(sourceRepo);
+  createTestRepo(sourceRepo);
+  const events = [];
+  const prompts = [];
+  const result = await runFactoryGoal({
+    goal: 'Fix add and mul', sourceRepo, factoryDir: path.join(root, 'factory'),
+    verifyCmd: '',
+    builders: [{ id: 'b1', provider: 'agy' }, { id: 'b2', provider: 'codex' }],
+    onEvent: ev => events.push(ev),
+    runCommand: async cmd => assert.fail(`no command may run in a run without tests: ${cmd}`),
+    runTurn: async ({ prompt, cwd }) => {
+      prompts.push(prompt);
+      if (prompt.includes('Milestone v0.1 Planner')) {
+        return { ok: true, text: JSON.stringify({ status: 'OK', tasks: [
+          { id: 't1', title: 'Fix add', outcome: 'a + b', ownedGlobs: ['src/add.js'], verifyCmd: 'npm test' },
+          { id: 't2', title: 'Fix mul', outcome: 'a * b', ownedGlobs: ['src/mul.js'] },
+        ] }) };
+      }
+      if (prompt.includes('blind independent code Reviewer')) return { ok: true, text: JSON.stringify({ summary: 'fine', findings: [] }) };
+      if (prompt.includes('[t1]')) fs.writeFileSync(path.join(cwd, 'src', 'add.js'), 'exports.add = (a, b) => a + b;\n');
+      else fs.writeFileSync(path.join(cwd, 'src', 'mul.js'), 'exports.mul = (a, b) => a * b;\n');
+      return { ok: true, text: 'done' };
+    },
+  });
+  assert.strictEqual(result.status, 'awaiting_approval', result.reason);
+  assert.strictEqual(result.noTests, true);
+  assert.match(result.candidate.diff, /a \+ b/);
+  assert.match(result.candidate.diff, /a \* b/);
+  assert.match(prompts.find(p => p.includes('Milestone v0.1 Planner')), /no test command/);
+  assert.ok(prompts.filter(p => p.includes('Task [')).every(p => /no test command, so nothing checks your change/.test(p)));
+  assert.match(prompts.find(p => p.includes('blind independent code Reviewer')), /No test command ran on this change/);
+  assert.ok(events.some(e => e.type === 'command_rejected' && e.taskId === 't1'));
+  assert.strictEqual(events.filter(e => e.type === 'verify_skipped').length, 2);
+  assert.ok(events.some(e => e.type === 'merge_gate' && e.ok && e.noTests));
+  assert.ok(events.some(e => e.type === 'awaiting_approval' && e.noTests));
+  await result.cleanup();
+});

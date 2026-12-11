@@ -436,6 +436,7 @@ function createAppServer({
       privacyTier: rec.privacyTier,
       seats: rec.seats,
       verifyCmd: rec.verifyCmd,
+      noTests: rec.noTests,
       setupCmd: rec.setupCmd,
       status: rec.status,
       stage: rec.stage,
@@ -475,6 +476,7 @@ function createAppServer({
         privacyTier: data.privacyTier,
         seats: data.seats,
         verifyCmd: data.verifyCmd,
+        noTests: data.noTests === true,
         setupCmd: data.setupCmd,
         status: data.status,
         stage: data.stage,
@@ -841,7 +843,10 @@ function createAppServer({
       const goal = String(body.goal || '').trim();
       const sourceRepo = String(body.sourceRepo || '').trim();
       const privacyTier = body.privacyTier || 'private';
-      const verifyCmd = String(body.verifyCmd || 'npm test').trim();
+      // A blank test command is looked up in the repo. Running with no tests
+      // at all is allowed only when the operator says so (noTests).
+      const noTests = body.noTests === true;
+      const verifyCmd = noTests ? '' : String(body.verifyCmd || '').trim() || detectVerifyCmd(sourceRepo);
       const setupCmd = String(body.setupCmd || '').trim();
       const toSeat = (s, id) => (s && typeof s === 'object' && s.provider
         ? { id: String(s.id || id), provider: String(s.provider), model: String(s.model || '').trim(), effort: String(s.effort || '').trim() }
@@ -859,6 +864,10 @@ function createAppServer({
 
       if (!goal || !sourceRepo) {
         sendJson(res, 400, { error: 'Factory run requires goal and sourceRepo.' });
+        return;
+      }
+      if (!verifyCmd && !noTests) {
+        sendJson(res, 400, { error: 'No test command was given and none could be found in the repo. Type the command that runs its tests, or tick "No tests" to run without any.' });
         return;
       }
       if (!builders.length) {
@@ -884,6 +893,7 @@ function createAppServer({
         privacyTier,
         seats: { planner, builders, reviewer: reviewer || null },
         verifyCmd,
+        noTests,
         setupCmd,
         status: 'running',
         stage: 'starting',
@@ -951,6 +961,7 @@ function createAppServer({
         privacyTier: rec.privacyTier,
         seats: rec.seats,
         verifyCmd: rec.verifyCmd,
+        noTests: rec.noTests,
         setupCmd: rec.setupCmd,
         status: rec.status,
         stage: rec.stage,

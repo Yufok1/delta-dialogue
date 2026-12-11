@@ -162,16 +162,21 @@ function buildPlannerPrompt({ goal, poolHits, verifyCmd }) {
   const lessons = poolHits.length
     ? poolHits.map(e => `- [${e.status}] ${e.title}: ${e.body}`).join('\n')
     : '(none)';
+  const checks = verifyCmd
+    ? [
+      `Each task's verifyCmd must pass once that task alone is done (other tasks' changes are not in its worktree). It must be a plain test command (npm test, node test/x.test.js, pytest...), with no inline code (node -e) and no shell operators, or it is refused.`,
+      `A single task with no verifyCmd is checked with: ${verifyCmd}`,
+      `With two tasks, a task with no usable verifyCmd is checked with "${verifyCmd}" on both tasks combined, and a failure there goes back to its builder.`,
+      `The full command "${verifyCmd}" always runs on the merged result before review.`,
+    ]
+    : ['This run has no test command: the operator chose to run without tests, so leave verifyCmd out; no command is run to check the tasks.'];
   return [
     'You are the Milestone v0.1 Planner. Emit ONLY valid JSON (no prose outside JSON).',
     'Decompose the coding goal into 1 or at most 2 parallel tasks with STRICTLY DISJOINT ownedGlobs.',
     'If the goal is ambiguous or impossible without breaking constraints, emit: {"status":"SPEC_CONFLICT","reason":"..."}',
     'Otherwise emit:',
     '{"status":"OK","tasks":[{"id":"t1","title":"...","outcome":"...","ownedGlobs":["src/..."],"readOnlyGlobs":["test/**"],"constraints":[{"id":"C1","text":"..."}],"verifyCmd":"..."}]}',
-    `Each task's verifyCmd must pass once that task alone is done (other tasks' changes are not in its worktree). It must be a plain test command (npm test, node test/x.test.js, pytest...), with no inline code (node -e) and no shell operators, or it is refused.`,
-    `A single task with no verifyCmd is checked with: ${verifyCmd}`,
-    `With two tasks, a task with no usable verifyCmd is checked with "${verifyCmd}" on both tasks combined, and a failure there goes back to its builder.`,
-    `The full command "${verifyCmd}" always runs on the merged result before review.`,
+    ...checks,
     '',
     `Goal:\n${goal}`,
     '',
@@ -179,7 +184,7 @@ function buildPlannerPrompt({ goal, poolHits, verifyCmd }) {
   ].join('\n');
 }
 
-function buildBuilderTaskCard(task, verifyCmd, { combined = false } = {}) {
+function buildBuilderTaskCard(task, verifyCmd, { combined = false, noTests = false } = {}) {
   const constraints = (task.constraints || []).map(c => `- [${c.id}] ${c.text}`).join('\n') || '(none)';
   return [
     `Task [${task.id}] ${task.title}`,
@@ -188,7 +193,9 @@ function buildBuilderTaskCard(task, verifyCmd, { combined = false } = {}) {
     `Read-only paths (never edit): ${(task.readOnlyGlobs || []).join(', ') || '(none)'}`,
     `Verbatim constraints:\n${constraints}`,
     'Complete this task in its isolated worktree. You may create missing owned files. Other tasks run separately and their edits are absent here.',
-    combined
+    noTests
+      ? 'This run has no test command, so nothing checks your change automatically. Read your change back carefully, and say in your reply what you could not check.'
+      : combined
       ? `Your task has no check that can pass with only your part done, so after every task is done the factory runs this verification command on all of them combined: ${verifyCmd}. If it fails, you get the output and another attempt.`
       : `After you edit, the factory runs this verification command for you: ${verifyCmd}`,
     'Use your file tools to make the changes. Shell access is not required. Describe the changes and any checks you could not run.',
@@ -238,7 +245,7 @@ async function withBuilderPrompt({ provider, worktreePath, card, background, fee
   }
 }
 
-function buildBlindReviewPrompt({ tasks, diffStat, diff }) {
+function buildBlindReviewPrompt({ tasks, diffStat, diff, noTests = false }) {
   const outcomes = tasks.map(t => {
     const cs = (t.constraints || []).map(c => `  - [${c.id}] ${c.text}`).join('\n');
     return `* ${t.id}: ${t.outcome}${cs ? `\n${cs}` : ''}`;
@@ -248,6 +255,7 @@ function buildBlindReviewPrompt({ tasks, diffStat, diff }) {
     'Your working directory is the merged candidate. Inspect the task requirements and code diff below. Check behavior, edge cases, and regressions.',
     'Emit ONLY JSON: {"summary":"...","findings":[{"severity":"high|medium|low","blocking":true|false,"file":"...","summary":"...","reproCmd":"..."}]}',
     'CRITICAL RULE: Set blocking=true ONLY when you supply a reproCmd that passes on the base commit and fails against the candidate branch; any critique without a verified regression reproCmd is advisory.',
+    ...(noTests ? ['No test command ran on this change: the operator chose to run without tests, so your reading is the only check it gets.'] : []),
     '',
     `Task requirements:\n${outcomes}`,
     '',
@@ -351,6 +359,10 @@ async function runFactoryGoal({
   signal,
 }) {
   const emit = makeEmitter({ runId, onEvent, store });
+  // An empty test command means the operator chose to run without tests:
+  // no gate runs, and the approval screen says so.
+  verifyCmd = String(verifyCmd ?? '').trim();
+  const noTests = !verifyCmd;
 
   if (!goal || !String(goal).trim()) throw new Error('Factory run requires a non-empty goal.');
   if (!sourceRepo) throw new Error('Factory run requires a sourceRepo path.');
@@ -367,7 +379,7 @@ async function runFactoryGoal({
     if (!check.ok) return { ok: false, runId, status: 'blocked', reason: check.reason };
   }
 
-  emit('run_started', { goal, sourceRepo, privacyTier, verifyCmd, setupCmd, planner, builders: activeBuilders, reviewer: reviewer || null });
+  emit('run_started', { goal, sourceRepo, privacyTier, verifyCmd, noTests, setupCmd, planner, builders: activeBuilders, reviewer: reviewer || null });
 
   // Everything the run creates in the factory clone, so any exit can remove it.
   let clone = null;
@@ -540,7 +552,10 @@ async function runFactoryGoal({
         if (tasks.length > 1) return await fail('planner_invalid', `Task ${t.id} has no owned files; with two tasks each one needs its own file scope.`);
         t.ownedGlobs = ['**'];
       }
-      if (t.verifyCmd) {
+      if (t.verifyCmd && noTests) {
+        emit('command_rejected', { role: 'planner', taskId: t.id, cmd: String(t.verifyCmd), reason: 'This run has no test command, so task checks are not run.' });
+        t.verifyCmd = '';
+      } else if (t.verifyCmd) {
         const cmdCheck = validateShellCommand(t.verifyCmd, { operatorCmd: verifyCmd });
         if (!cmdCheck.ok) {
           emit('command_rejected', { role: 'planner', taskId: t.id, cmd: String(t.verifyCmd), reason: cmdCheck.reason, fallbackCmd: verifyCmd });
@@ -552,7 +567,7 @@ async function runFactoryGoal({
     if (!scopeCheck.ok) return await fail('scope_overlap', scopeCheck.reason);
 
     // 3. Stage 2: Parallel Builders (up to 2) in isolated worktrees
-    emit('stage', { stage: 'builders', tasks: tasks.map(t => ({ id: t.id, title: t.title, ownedGlobs: t.ownedGlobs, verifyCmd: t.verifyCmd || (tasks.length > 1 ? `${verifyCmd} (on all tasks combined)` : verifyCmd) })) });
+    emit('stage', { stage: 'builders', tasks: tasks.map(t => ({ id: t.id, title: t.title, ownedGlobs: t.ownedGlobs, verifyCmd: noTests ? '' : t.verifyCmd || (tasks.length > 1 ? `${verifyCmd} (on all tasks combined)` : verifyCmd) })) });
 
     // Which check gates each builder. The operator's full command needs every
     // task's part, so in a run with two tasks it cannot pass in a worktree that
@@ -589,7 +604,7 @@ async function runFactoryGoal({
         currentModel: seat.model || '',
         currentEffort: seat.effort || '',
         session: '',
-        card: buildBuilderTaskCard(task, task.gateCmd || verifyCmd, { combined: !task.gateCmd }),
+        card: buildBuilderTaskCard(task, task.gateCmd || verifyCmd, { combined: !task.gateCmd, noTests }),
         background: buildBuilderBackground(goal, scopedLessons),
         feedback: '',
         lastReason: 'Verification failed',
@@ -681,8 +696,13 @@ async function runFactoryGoal({
         await stageFiles({ worktreePath: wt.worktreePath, files: scan.files });
         const message = `factory(${task.id}): ${task.title || task.id}`;
         if (!cmd) {
-          // Checked on the combined result by the merge gate.
+          // Checked on the combined result by the merge gate, or not at all
+          // in a run without tests.
           const committed = await commitStaged({ worktreePath: wt.worktreePath, message });
+          if (noTests) {
+            emit('verify_skipped', { taskId: task.id, agentId, attempt });
+            return { ...base, ok: true, task, branch: wt.branch, worktreePath: wt.worktreePath, sha: committed.sha };
+          }
           emit('verify_combined', { taskId: task.id, agentId, attempt, cmd: verifyCmd });
           return { ...base, ok: true, combined: true, task, branch: wt.branch, worktreePath: wt.worktreePath, sha: committed.sha };
         }
@@ -737,14 +757,14 @@ async function runFactoryGoal({
         branches: builderResults.map(r => r.branch),
         baseSha: clone.baseSha,
         runId,
-        verifyFn: async dir => {
+        verifyFn: noTests ? null : async dir => {
           const prep = await setupWorktree(dir, 'merge-candidate');
           if (!prep.ok) return { ...prep.result, ok: false, output: `The setup command "${setupCmd}" failed on the combined result:\n${prep.result?.output || ''}` };
           return execCmd(verifyCmd, dir, 'merge-gate');
         },
       });
       if (candidate.ok) owned.push({ worktreePath: candidate.worktreePath, branch: candidate.candidateBranch });
-      emit('merge_gate', { ok: candidate.ok, conflict: Boolean(candidate.conflict), empty: Boolean(candidate.empty), cmd: verifyCmd, output: candidate.gateResult?.output || '' });
+      emit('merge_gate', { ok: candidate.ok, conflict: Boolean(candidate.conflict), empty: Boolean(candidate.empty), cmd: verifyCmd, noTests, output: candidate.gateResult?.output || '' });
       if (candidate.ok) break;
 
       const output = candidate.gateResult?.output || 'Verification failed';
@@ -791,7 +811,7 @@ async function runFactoryGoal({
       effort: chosenReviewer.effort,
       cwd: candidate.worktreePath,
       mode: 'review',
-      prompt: buildBlindReviewPrompt({ tasks, diffStat: candidate.diffStat, diff: candidate.diff }),
+      prompt: buildBlindReviewPrompt({ tasks, diffStat: candidate.diffStat, diff: candidate.diff, noTests }),
     });
     if (aborted()) return await fail('aborted', 'Stopped by the operator.');
 
@@ -893,6 +913,7 @@ async function runFactoryGoal({
       blockingCount: blockingFindings.length,
       reviewBlocked: blockingFindings.length > 0,
       reviewOk: review.ok,
+      noTests,
     });
 
     // Everything needed to rebuild the approval gate after a server restart.
@@ -911,6 +932,7 @@ async function runFactoryGoal({
       runId,
       status: 'awaiting_approval',
       reviewBlocked: blockingFindings.length > 0,
+      noTests,
       tasks,
       builderResults: builderResults.map(b => ({ taskId: b.task.id, agentId: b.agentId, provider: b.provider, model: b.model, branch: b.branch, sha: b.sha })),
       candidate: {

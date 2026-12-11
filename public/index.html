@@ -175,6 +175,7 @@
             <div class="field grow">
               <label for="f-verify">Test Command</label>
               <input id="f-verify" type="text" placeholder="Auto-detected from repo (e.g. npm test, pytest, ...)">
+              <label class="help-inline"><input id="f-notests" type="checkbox"> No tests (nothing checks the change before you approve it)</label>
             </div>
           </div>
           <div class="field">
@@ -253,6 +254,7 @@
               <h3>Ready for Your Review — Approve Squash-Merge?</h3>
               <span id="merge-meta" class="mono muted"></span>
             </div>
+            <div id="merge-notests" class="notice error hidden">No tests ran on this change. The run had no test command, so only the reviewer read it.</div>
             <pre id="merge-diff" class="code-box"></pre>
             <div id="merge-review" class="stack mt"></div>
             <div class="row mt">
