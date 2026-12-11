@@ -7,7 +7,7 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 const { createFactoryStore } = require('../server/factory/store');
 const { createPoolMcpServer } = require('../server/factory/mcp');
-const { runFactoryGoal } = require('../server/factory/pipeline');
+const { runFactoryGoal, validateShellCommand, defaultRunCommand } = require('../server/factory/pipeline');
 
 function createTestRepo(dir) {
   const run = args => {
@@ -22,6 +22,9 @@ function createTestRepo(dir) {
     path.join(dir, 'test', 'math.test.js'),
     'const assert = require("assert");\nconst { add } = require("../src/add");\nconst { mul } = require("../src/mul");\nassert.strictEqual(add(2, 3), 5);\nassert.strictEqual(mul(2, 3), 6);\n'
   );
+  // One check per task, so each builder's own fix can pass on its own.
+  fs.writeFileSync(path.join(dir, 'test', 'add.test.js'), 'const assert = require("assert");\nassert.strictEqual(require("../src/add").add(2, 3), 5);\n');
+  fs.writeFileSync(path.join(dir, 'test', 'mul.test.js'), 'const assert = require("assert");\nassert.strictEqual(require("../src/mul").mul(2, 3), 6);\n');
   run(['init', '-b', 'main']);
   run(['config', 'user.name', 'Test']);
   run(['config', 'user.email', 'test@local']);
@@ -52,8 +55,8 @@ test('pipeline: Milestone v0.1 end-to-end (planner -> 2 parallel builders w/ ret
         text: JSON.stringify({
           status: 'OK',
           tasks: [
-            { id: 't-add', title: 'Fix add', outcome: 'add returns a + b', ownedGlobs: ['src/add.js'], readOnlyGlobs: ['test/**'], constraints: [{ id: 'C1', text: 'Keep exports.add signature' }], verifyCmd: 'node -e "require(\'./src/add\').add(2,3)===5||process.exit(1)"' },
-            { id: 't-mul', title: 'Fix mul', outcome: 'mul returns a * b', ownedGlobs: ['src/mul.js'], readOnlyGlobs: ['test/**'], constraints: [{ id: 'C2', text: 'Keep exports.mul signature' }], verifyCmd: 'node -e "require(\'./src/mul\').mul(2,3)===6||process.exit(1)"' },
+            { id: 't-add', title: 'Fix add', outcome: 'add returns a + b', ownedGlobs: ['src/add.js'], readOnlyGlobs: ['test/**'], constraints: [{ id: 'C1', text: 'Keep exports.add signature' }], verifyCmd: 'node test/add.test.js' },
+            { id: 't-mul', title: 'Fix mul', outcome: 'mul returns a * b', ownedGlobs: ['src/mul.js'], readOnlyGlobs: ['test/**'], constraints: [{ id: 'C2', text: 'Keep exports.mul signature' }], verifyCmd: 'node test/mul.test.js' },
           ],
         }),
       };
@@ -90,7 +93,7 @@ test('pipeline: Milestone v0.1 end-to-end (planner -> 2 parallel builders w/ ret
         text: JSON.stringify({
           summary: 'Clean fixes',
           findings: [
-            { severity: 'medium', blocking: true, file: 'src/add.js', summary: 'Suspicious check', reproCmd: 'node -e "require(\'./src/add\').add(2,3)===5||process.exit(1)"' },
+            { severity: 'medium', blocking: true, file: 'src/add.js', summary: 'Suspicious check', reproCmd: 'node test/add.test.js' },
           ],
         }),
       };
@@ -112,6 +115,8 @@ test('pipeline: Milestone v0.1 end-to-end (planner -> 2 parallel builders w/ ret
   });
 
   assert.strictEqual(result.status, 'awaiting_approval');
+  // Each task's own check is a plain test file, which the command guard allows.
+  assert.deepStrictEqual(events.filter(e => e.type === 'command_rejected'), []);
   assert.strictEqual(agyAttempts, 2);
   // Non-failing reproCmd was downgraded from blocking=true to blocking=false.
   assert.strictEqual(result.review.findings[0].blocking, false);
