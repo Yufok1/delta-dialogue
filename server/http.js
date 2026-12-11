@@ -214,6 +214,27 @@ function detectVerifyCmd(repoDir) {
   return '';
 }
 
+// The command that installs a repo's dependencies in a fresh worktree, so
+// its tests can run there. Only JavaScript package managers are detected,
+// from the lock file the repo commits; they install into the worktree
+// itself. Python and others are left blank: installing would change an
+// environment outside the worktree, so the operator types that command.
+function detectSetupCmd(repoDir) {
+  if (!repoDir || !path.isAbsolute(repoDir)) return '';
+  const has = rel => fs.existsSync(path.join(repoDir, rel));
+  if (!has('package.json')) return '';
+  let pkg = null;
+  try { pkg = JSON.parse(fs.readFileSync(path.join(repoDir, 'package.json'), 'utf8')); } catch { return ''; }
+  const deps = ['dependencies', 'devDependencies', 'optionalDependencies']
+    .some(k => pkg && pkg[k] && typeof pkg[k] === 'object' && Object.keys(pkg[k]).length);
+  if (!deps) return '';
+  if (has('pnpm-lock.yaml')) return 'pnpm install --frozen-lockfile';
+  if (has('bun.lock') || has('bun.lockb')) return 'bun install --frozen-lockfile';
+  if (has('yarn.lock')) return has('.yarnrc.yml') ? 'yarn install --immutable' : 'yarn install --frozen-lockfile';
+  if (has('package-lock.json') || has('npm-shrinkwrap.json')) return 'npm ci';
+  return 'npm install --no-package-lock';
+}
+
 function createAppServer({
   factoryDir = DEFAULT_FACTORY_DIR,
   reportsDir = DEFAULT_REPORTS_DIR,
@@ -414,6 +435,8 @@ function createAppServer({
       sourceRepo: rec.sourceRepo,
       privacyTier: rec.privacyTier,
       seats: rec.seats,
+      verifyCmd: rec.verifyCmd,
+      setupCmd: rec.setupCmd,
       status: rec.status,
       stage: rec.stage,
       reason: rec.reason || '',
@@ -451,6 +474,8 @@ function createAppServer({
         sourceRepo: data.sourceRepo || '',
         privacyTier: data.privacyTier,
         seats: data.seats,
+        verifyCmd: data.verifyCmd,
+        setupCmd: data.setupCmd,
         status: data.status,
         stage: data.stage,
         reason: data.reason || '',
@@ -790,7 +815,7 @@ function createAppServer({
     // ---- Coding Factory v0.1 ----
     if (method === 'GET' && p === '/api/factory/detect') {
       const repo = String(url.searchParams.get('repo') || '').trim();
-      sendJson(res, 200, { verifyCmd: detectVerifyCmd(repo) });
+      sendJson(res, 200, { verifyCmd: detectVerifyCmd(repo), setupCmd: detectSetupCmd(repo) });
       return;
     }
 
@@ -817,6 +842,7 @@ function createAppServer({
       const sourceRepo = String(body.sourceRepo || '').trim();
       const privacyTier = body.privacyTier || 'private';
       const verifyCmd = String(body.verifyCmd || 'npm test').trim();
+      const setupCmd = String(body.setupCmd || '').trim();
       const toSeat = (s, id) => (s && typeof s === 'object' && s.provider
         ? { id: String(s.id || id), provider: String(s.provider), model: String(s.model || '').trim(), effort: String(s.effort || '').trim() }
         : null);
@@ -857,6 +883,8 @@ function createAppServer({
         sourceRepo,
         privacyTier,
         seats: { planner, builders, reviewer: reviewer || null },
+        verifyCmd,
+        setupCmd,
         status: 'running',
         stage: 'starting',
         reason: '',
@@ -875,6 +903,7 @@ function createAppServer({
         factoryDir,
         privacyTier,
         verifyCmd,
+        setupCmd,
         planner,
         builders,
         reviewer,
@@ -921,6 +950,8 @@ function createAppServer({
         sourceRepo: rec.sourceRepo,
         privacyTier: rec.privacyTier,
         seats: rec.seats,
+        verifyCmd: rec.verifyCmd,
+        setupCmd: rec.setupCmd,
         status: rec.status,
         stage: rec.stage,
         reason: rec.reason,

@@ -549,3 +549,64 @@ test('files a test command writes are never committed and never blamed on the bu
   assert.doesNotMatch(result.candidate.diff, /coverage|touched by the test run/);
   await result.cleanup();
 });
+
+test('the setup command installs dependencies in every fresh worktree before tests run, and its files are never committed', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-setup-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
+  const sourceRepo = path.join(root, 'source');
+  fs.mkdirSync(sourceRepo);
+  createTestRepo(sourceRepo);
+  const setupDirs = [];
+  const events = [];
+  const runCommand = async (cmd, cwd) => {
+    if (cmd === 'install-deps') {
+      setupDirs.push(cwd);
+      // Not git-ignored in this repo, and it rewrites a tracked file too.
+      fs.mkdirSync(path.join(cwd, 'node_modules', 'dep'), { recursive: true });
+      fs.writeFileSync(path.join(cwd, 'node_modules', 'dep', 'index.js'), 'module.exports = 1;\n');
+      fs.writeFileSync(path.join(cwd, 'test', 'math.test.js'), '// rewritten by setup\n');
+      return { ok: true, code: 0, output: 'installed' };
+    }
+    const hasDeps = fs.existsSync(path.join(cwd, 'node_modules', 'dep', 'index.js'));
+    if (cmd === 'node test/zero.test.js') {
+      // The reviewer's repro: needs the dependency on base and candidate alike.
+      const isBase = fs.readFileSync(path.join(cwd, 'src', 'add.js'), 'utf8').includes('a - b');
+      return { ok: hasDeps && isBase, code: 1, output: hasDeps ? 'regression' : 'Cannot find module dep' };
+    }
+    return { ok: hasDeps, code: hasDeps ? 0 : 1, output: hasDeps ? 'pass' : 'Cannot find module dep' };
+  };
+  const result = await runFactoryGoal({
+    goal: 'Fix add', sourceRepo, factoryDir: path.join(root, 'factory'),
+    verifyCmd: 'run-tests', setupCmd: 'install-deps',
+    builders: [{ provider: 'agy' }],
+    onEvent: ev => events.push(ev),
+    runCommand,
+    runTurn: async ({ prompt, cwd }) => {
+      if (prompt.includes('Milestone v0.1 Planner')) return { ok: true, text: JSON.stringify({ status: 'OK', tasks: [{ id: 't1', title: 'Fix add', outcome: 'a + b', ownedGlobs: ['src/add.js'], readOnlyGlobs: ['test/**'] }] }) };
+      if (prompt.includes('blind independent code Reviewer')) return { ok: true, text: JSON.stringify({ summary: 'x', findings: [{ blocking: true, summary: 'breaks zero', reproCmd: 'node test/zero.test.js' }] }) };
+      fs.writeFileSync(path.join(cwd, 'src', 'add.js'), 'exports.add = (a, b) => a + b;\n');
+      return { ok: true, text: 'fixed' };
+    },
+  });
+  assert.strictEqual(result.status, 'awaiting_approval', result.reason);
+  // Task worktree, merge candidate and the reviewer's base-commit check.
+  assert.strictEqual(setupDirs.length, 3);
+  assert.ok(events.filter(e => e.type === 'diff_scan').every(e => e.ok));
+  assert.ok(events.some(e => e.type === 'setup' && e.kept.includes('node_modules/') && e.restored.includes('test/math.test.js')));
+  assert.doesNotMatch(result.candidate.diff, /node_modules|rewritten by setup/);
+  // The base commit had its dependencies too, so the regression was proved.
+  assert.strictEqual(result.review.findings[0].verifiedRegression, true);
+  await result.cleanup();
+
+  // A setup command that fails stops the run with its output.
+  const failed = await runFactoryGoal({
+    goal: 'Fix add', sourceRepo, factoryDir: path.join(root, 'factory'),
+    verifyCmd: 'run-tests', setupCmd: 'install-deps --broken',
+    runCommand: async cmd => (cmd.startsWith('install-deps') ? { ok: false, code: 1, output: 'npm ERR! lock file out of date' } : { ok: true, output: '' }),
+    runTurn: async ({ prompt }) => (prompt.includes('Planner')
+      ? { ok: true, text: JSON.stringify({ status: 'OK', tasks: [{ id: 't1', title: 'x', outcome: 'x', ownedGlobs: ['src/add.js'] }] }) }
+      : assert.fail('no builder may run without its setup')),
+  });
+  assert.strictEqual(failed.status, 'setup_failed');
+  assert.match(failed.reason, /lock file out of date/);
+});

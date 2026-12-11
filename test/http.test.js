@@ -371,3 +371,38 @@ test('http council chat: talk to seats before, during and after a discussion, an
     try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch {}
   }
 });
+
+test('http factory detect: suggests the install command a repo needs, from the lock file it commits', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-detect-'));
+  const app = createAppServer({
+    factoryDir: path.join(root, 'factory'),
+    reportsDir: path.join(root, 'reports'),
+    councilsDir: path.join(root, 'councils'),
+    workhorseLogPath: path.join(root, 'live.log'),
+    runTurn: async () => ({ ok: true, kind: 'ok', ms: 1, text: '' }),
+  });
+  const { url } = await app.start({ port: 0 });
+  const make = (name, files) => {
+    const dir = path.join(root, name);
+    fs.mkdirSync(dir, { recursive: true });
+    for (const [rel, body] of Object.entries(files)) fs.writeFileSync(path.join(dir, rel), body);
+    return dir;
+  };
+  const detect = dir => fetch(`${url}/api/factory/detect?repo=${encodeURIComponent(dir)}`).then(r => r.json());
+  const withDeps = JSON.stringify({ scripts: { test: 'jest' }, devDependencies: { jest: '1' } });
+  try {
+    assert.strictEqual((await detect(make('npm', { 'package.json': withDeps, 'package-lock.json': '{}' }))).setupCmd, 'npm ci');
+    assert.strictEqual((await detect(make('pnpm', { 'package.json': withDeps, 'pnpm-lock.yaml': '' }))).setupCmd, 'pnpm install --frozen-lockfile');
+    assert.strictEqual((await detect(make('yarn1', { 'package.json': withDeps, 'yarn.lock': '' }))).setupCmd, 'yarn install --frozen-lockfile');
+    assert.strictEqual((await detect(make('yarn4', { 'package.json': withDeps, 'yarn.lock': '', '.yarnrc.yml': '' }))).setupCmd, 'yarn install --immutable');
+    assert.strictEqual((await detect(make('nolock', { 'package.json': withDeps }))).setupCmd, 'npm install --no-package-lock');
+    // A repo with no dependencies needs no install.
+    const bare = await detect(make('bare', { 'package.json': JSON.stringify({ scripts: { test: 'node --test' } }) }));
+    assert.strictEqual(bare.setupCmd, '');
+    assert.strictEqual(bare.verifyCmd, 'npm test');
+    assert.strictEqual((await detect(make('py', { 'pyproject.toml': '' }))).setupCmd, '');
+  } finally {
+    await app.close();
+    try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch {}
+  }
+});

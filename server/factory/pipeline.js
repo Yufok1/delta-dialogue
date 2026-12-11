@@ -24,10 +24,14 @@ const {
   stageFiles,
   commitStaged,
   cleanLeftovers,
+  prepareWorktree,
   prepareMergeCandidate,
   squashMergeToSource,
 } = require('./worktrees');
 const path = require('path');
+
+// A worktree whose setup command failed: the run stops as setup_failed.
+class SetupError extends Error {}
 
 function parseJsonBlock(text) {
   const raw = String(text || '').trim();
@@ -333,6 +337,7 @@ async function runFactoryGoal({
   factoryDir,
   privacyTier = 'private',
   verifyCmd = 'npm test',
+  setupCmd = '',
   planner = DEFAULT_FACTORY_ROLES.planner,
   builders = DEFAULT_FACTORY_ROLES.builders,
   reviewer,
@@ -362,7 +367,7 @@ async function runFactoryGoal({
     if (!check.ok) return { ok: false, runId, status: 'blocked', reason: check.reason };
   }
 
-  emit('run_started', { goal, sourceRepo, privacyTier, verifyCmd, planner, builders: activeBuilders, reviewer: reviewer || null });
+  emit('run_started', { goal, sourceRepo, privacyTier, verifyCmd, setupCmd, planner, builders: activeBuilders, reviewer: reviewer || null });
 
   // Everything the run creates in the factory clone, so any exit can remove it.
   let clone = null;
@@ -385,6 +390,16 @@ async function runFactoryGoal({
       ? path.join(clone.factoryDir, 'logs', runId, `${String(cmdSeq).padStart(2, '0')}-${tag}`)
       : '';
     return runCommand(cmd, cwd, { signal, logFile });
+  };
+
+  // Every fresh worktree gets the operator's setup command (dependencies)
+  // before anything runs in it. Returns { ok, keep } (see prepareWorktree).
+  setupCmd = String(setupCmd || '').trim();
+  const setupWorktree = async (dir, where) => {
+    if (!setupCmd) return { ok: true, keep: [] };
+    const prep = await prepareWorktree({ worktreePath: dir, setupCmd, runSetup: (cmd, cwd) => execCmd(cmd, cwd, `setup-${where}`) });
+    emit('setup', { where, cmd: setupCmd, ok: prep.ok, kept: prep.keep, restored: prep.restored, output: prep.ok ? '' : prep.result?.output || '' });
+    return prep;
   };
 
   // Helper to run an agent turn with MCP identity token + audit logging.
@@ -560,8 +575,11 @@ async function runFactoryGoal({
         runId,
         taskId: task.id,
         readOnlyGlobs: task.readOnlyGlobs,
+        prepare: dir => setupWorktree(dir, task.id),
       });
       owned.push({ worktreePath: wt.worktreePath, branch: wt.branch });
+      const prep = wt.prepared;
+      if (!prep.ok) throw new SetupError(`The setup command "${setupCmd}" failed in the worktree for ${task.id}:\n${prep.result?.output || ''}`);
       const scopedLessons = store ? store.searchPool({ query: `${task.title} ${task.outcome}`, scope: task.ownedGlobs[0] || '', limit: 4 }) : [];
       return {
         task,
@@ -576,6 +594,7 @@ async function runFactoryGoal({
         feedback: '',
         lastReason: 'Verification failed',
         attempts: 0,
+        keep: prep.keep,
       };
     }
 
@@ -630,6 +649,7 @@ async function runFactoryGoal({
           baseSha: wt.baseSha,
           ownedGlobs: task.ownedGlobs,
           readOnlyGlobs: task.readOnlyGlobs,
+          ignore: b.keep,
         });
         emit('diff_scan', { taskId: task.id, agentId, attempt, ok: scan.ok, files: scan.files, outOfScope: scan.outOfScope, touchedReadOnly: scan.touchedReadOnly, gamingFlags: scan.gamingFlags });
 
@@ -670,7 +690,7 @@ async function runFactoryGoal({
         const checkRes = await execCmd(cmd, wt.worktreePath, `verify-${task.id}-a${attempt}`);
         emit('verify_gate', { taskId: task.id, agentId, attempt, cmd, ok: checkRes.ok, code: checkRes.code, output: checkRes.output });
         const committed = checkRes.ok ? await commitStaged({ worktreePath: wt.worktreePath, message }) : null;
-        const leftovers = await cleanLeftovers({ worktreePath: wt.worktreePath });
+        const leftovers = await cleanLeftovers({ worktreePath: wt.worktreePath, keep: b.keep });
         if (leftovers.length) emit('test_leftovers', { taskId: task.id, agentId, attempt, cmd, files: leftovers });
         if (checkRes.ok) {
           return { ...base, ok: true, task, branch: wt.branch, worktreePath: wt.worktreePath, sha: committed.sha };
@@ -691,7 +711,11 @@ async function runFactoryGoal({
 
     const started = await Promise.allSettled(tasks.map((t, i) => startBuilder(t, i)));
     const startFailed = started.findIndex(s => s.status !== 'fulfilled');
-    if (startFailed >= 0) return await fail('error', `[${tasks[startFailed].id}] ${started[startFailed].reason?.message || String(started[startFailed].reason)}`);
+    if (startFailed >= 0) {
+      const err = started[startFailed].reason;
+      if (aborted()) return await fail('aborted', 'Stopped by the operator.');
+      return await fail(err instanceof SetupError ? 'setup_failed' : 'error', err instanceof SetupError ? err.message : `[${tasks[startFailed].id}] ${err?.message || String(err)}`);
+    }
     const builders = started.map(s => s.value);
 
     let builderResults = await settleAll(builders, runBuilder);
@@ -713,7 +737,11 @@ async function runFactoryGoal({
         branches: builderResults.map(r => r.branch),
         baseSha: clone.baseSha,
         runId,
-        verifyFn: dir => execCmd(verifyCmd, dir, 'merge-gate'),
+        verifyFn: async dir => {
+          const prep = await setupWorktree(dir, 'merge-candidate');
+          if (!prep.ok) return { ...prep.result, ok: false, output: `The setup command "${setupCmd}" failed on the combined result:\n${prep.result?.output || ''}` };
+          return execCmd(verifyCmd, dir, 'merge-gate');
+        },
       });
       if (candidate.ok) owned.push({ worktreePath: candidate.worktreePath, branch: candidate.candidateBranch });
       emit('merge_gate', { ok: candidate.ok, conflict: Boolean(candidate.conflict), empty: Boolean(candidate.empty), cmd: verifyCmd, output: candidate.gateResult?.output || '' });
@@ -813,6 +841,19 @@ async function runFactoryGoal({
                 taskId: 'repro-base',
                 readOnlyGlobs: [],
               });
+              baseControlWt.prep = await setupWorktree(baseControlWt.worktreePath, 'repro-base');
+            }
+            if (!baseControlWt.prep.ok) {
+              // Without the base set up, a failure there proves nothing.
+              verifiedFindings.push({
+                ...f,
+                reproduced: true,
+                blocking: false,
+                baseSetupFailed: true,
+                reproOutput: repro.output,
+                baseReproOutput: `The setup command "${setupCmd}" failed on the base commit, so this could not be checked there:\n${baseControlWt.prep.result?.output || ''}`,
+              });
+              continue;
             }
             const baseRepro = await execCmd(reproCmd, baseControlWt.worktreePath, `repro-base-${fi + 1}`);
             const preExisting = !baseRepro.ok;

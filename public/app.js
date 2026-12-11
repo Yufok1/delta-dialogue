@@ -758,6 +758,8 @@
     else if (ev.type === 'diff_scan') appendFactoryLog(`[diff_scan:${ev.taskId}] ok=${ev.ok} out=${(ev.outOfScope || []).join(',')} gaming=${(ev.gamingFlags || []).join(',')}`);
     else if (ev.type === 'verify_gate') appendFactoryLog(`[gate:${ev.taskId}] ${ev.cmd} -> ${ev.ok ? 'PASS' : 'FAIL'}${ev.ok || !ev.output ? '' : `\n${ev.output}`}`);
     else if (ev.type === 'agent_turn_error') { state.liveStreams.delete(ev.agentId); appendFactoryLog(`!!! [${ev.role}:${ev.provider}${ev.model ? `/${ev.model}` : ''}] ${ev.kind}: ${ev.text}${ev.quota?.reason ? ` (${ev.quota.reason})` : ''}`); }
+    else if (ev.type === 'setup') appendFactoryLog(`[setup:${ev.where}] ${ev.cmd} -> ${ev.ok ? 'OK' : 'FAIL'}${ev.kept?.length ? ` · not committed: ${ev.kept.join(', ')}` : ''}${ev.restored?.length ? ` · put back: ${ev.restored.join(', ')}` : ''}${ev.ok || !ev.output ? '' : `\n${ev.output}`}`);
+    else if (ev.type === 'test_leftovers') appendFactoryLog(`[gate:${ev.taskId}] ${ev.cmd} left files behind; cleared before the next step and never committed: ${ev.files.join(', ')}`);
     else if (ev.type === 'clone_ready') appendFactoryLog(`[clone] ${ev.baseBranch} @ ${ev.baseSha}`);
     else if (ev.type === 'verify_combined') appendFactoryLog(`[gate:${ev.taskId}] no check of its own; checked with ${ev.cmd} on all tasks combined`);
     else if (ev.type === 'combined_retry') appendFactoryLog(`[merge_queue] ${ev.cmd} failed on the combined result; another attempt for ${ev.taskIds.join(', ')}`);
@@ -802,11 +804,13 @@
     if (saved) {
       if (saved.privacyTier) $('f-privacy').value = saved.privacyTier;
       if (saved.verifyCmd !== undefined) $('f-verify').value = saved.verifyCmd;
-      return;
+      if (saved.setupCmd !== undefined) $('f-setup').value = saved.setupCmd;
+      if (saved.verifyCmd !== undefined && saved.setupCmd !== undefined) return;
     }
     try {
-      const { verifyCmd } = await api(`/api/factory/detect?repo=${encodeURIComponent(clean)}`);
-      if (verifyCmd) $('f-verify').value = verifyCmd;
+      const { verifyCmd, setupCmd } = await api(`/api/factory/detect?repo=${encodeURIComponent(clean)}`);
+      if (verifyCmd && saved?.verifyCmd === undefined) $('f-verify').value = verifyCmd;
+      if (saved?.setupCmd === undefined) $('f-setup').value = setupCmd || '';
     } catch {}
   }
 
@@ -825,6 +829,7 @@
     saveRepoPref($('f-repo').value, {
       privacyTier: $('f-privacy').value,
       verifyCmd: $('f-verify').value,
+      setupCmd: $('f-setup').value,
     });
     try {
       const { runId } = await api('/api/factory/runs', {
@@ -834,6 +839,7 @@
           sourceRepo: $('f-repo').value,
           privacyTier: $('f-privacy').value,
           verifyCmd: $('f-verify').value,
+          setupCmd: $('f-setup').value,
           planner: mkSeat('planner', 'f-planner'),
           builders,
           reviewer: $('f-rev').value === 'auto' ? null : mkSeat('reviewer', 'f-rev'),

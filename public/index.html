@@ -178,6 +178,11 @@
             </div>
           </div>
           <div class="field">
+            <label for="f-setup">Setup Command (installs dependencies)</label>
+            <input id="f-setup" type="text" placeholder="Auto-detected for JavaScript repos (e.g. npm ci); blank = none">
+            <span class="help">Runs in every fresh copy of the repo before its tests, so the tests can find their dependencies. What it creates is never committed.</span>
+          </div>
+          <div class="field">
             <label>Agents &amp; Models</label>
             <span class="help">Pick each role's CLI, then its model. &quot;Default model&quot; uses that CLI's own default; &quot;Other&quot; lets you type any ID. Kilo free and auto models only run on Public repos.</span>
           </div>

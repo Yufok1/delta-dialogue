@@ -82,6 +82,9 @@ function normalizeRel(p) {
   return String(p || '').replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
 }
 
+// Is file one of these paths, or inside one of these folders ("dir/")?
+const underAny = (file, prefixes) => prefixes.some(p => (p.endsWith('/') ? file.startsWith(p) : file === p));
+
 function globToRegExp(glob) {
   const norm = normalizeRel(glob);
   let re = '^';
@@ -273,7 +276,9 @@ async function resolveBase(factoryRepo, baseSha, baseBranch) {
   return mustGit(factoryRepo, ['rev-parse', `refs/remotes/origin/${baseBranch || 'main'}`], 'resolve base branch');
 }
 
-async function createTaskWorktree({ factoryRepo, factoryDir = path.dirname(factoryRepo), baseSha, baseBranch, runId = 'run', taskId = 'task', readOnlyGlobs = [] }) {
+// prepare(worktreePath): runs before the read-only lock (setup may need to
+// write anywhere); its result is returned as `prepared`.
+async function createTaskWorktree({ factoryRepo, factoryDir = path.dirname(factoryRepo), baseSha, baseBranch, runId = 'run', taskId = 'task', readOnlyGlobs = [], prepare }) {
   const slug = `${runId}-${taskId}-${crypto.randomUUID().slice(0, 6)}`.replace(/[^A-Za-z0-9_.-]/g, '-');
   const branch = `factory/${slug}`;
   const worktreesRoot = path.join(factoryDir, 'worktrees');
@@ -282,8 +287,15 @@ async function createTaskWorktree({ factoryRepo, factoryDir = path.dirname(facto
   const base = await resolveBase(factoryRepo, baseSha, baseBranch);
 
   await withRepoLock(factoryRepo, () => mustGit(factoryRepo, ['worktree', 'add', '-b', branch, worktreePath, base], 'create task worktree'));
+  let prepared;
+  try {
+    prepared = prepare ? await prepare(worktreePath) : undefined;
+  } catch (err) {
+    await removeWorktree({ factoryRepo, worktreePath, branch });
+    throw err;
+  }
   const lockedFiles = setReadOnlyForGlobs(worktreePath, readOnlyGlobs, true);
-  return { worktreePath, branch, baseSha: base, lockedFiles };
+  return { worktreePath, branch, baseSha: base, lockedFiles, prepared };
 }
 
 // Cleanup never throws: a failed cleanup must not hide the run's real result.
@@ -302,11 +314,13 @@ async function removeWorktree({ factoryRepo, worktreePath, branch }) {
   });
 }
 
-async function scanDiff({ worktreePath, baseSha, ownedGlobs = [], readOnlyGlobs = [] }) {
+// ignore: paths the setup command created before the builder started (see
+// prepareWorktree), such as a node_modules folder the repo doesn't ignore.
+async function scanDiff({ worktreePath, baseSha, ownedGlobs = [], readOnlyGlobs = [], ignore = [] }) {
   const trackedRes = await mustGit(worktreePath, ['diff', '--name-only', baseSha], 'diff --name-only');
-  const untrackedRes = await mustGit(worktreePath, ['ls-files', '--others', '--exclude-standard'], 'ls-files untracked');
+  const untrackedRes = await mustGit(worktreePath, ['ls-files', '--others', '--exclude-standard', ...ignore.map(k => `--exclude=/${k}`)], 'ls-files untracked');
   const tracked = trackedRes ? trackedRes.split(/\r?\n/).filter(Boolean).map(normalizeRel) : [];
-  const untracked = untrackedRes ? untrackedRes.split(/\r?\n/).filter(Boolean).map(normalizeRel) : [];
+  const untracked = untrackedRes ? untrackedRes.split(/\r?\n/).filter(Boolean).map(normalizeRel).filter(f => !underAny(f, ignore)) : [];
   const files = [...new Set([...tracked, ...untracked])];
 
   const outOfScope = ownedGlobs.length ? files.filter(f => !matchAnyGlob(f, ownedGlobs)) : [];
@@ -353,6 +367,26 @@ async function stageFiles({ worktreePath, files = [] }) {
   await mustGit(worktreePath, ['add', '-A', '--pathspec-from-file=-', '--pathspec-file-nul'], 'stage scanned files', { input: `${files.join('\0')}\0`, env: { GIT_LITERAL_PATHSPECS: '1' } });
 }
 
+// Runs the operator's setup command (installing dependencies, say) in a
+// fresh worktree, so its tests can run. What setup creates that git doesn't
+// ignore is returned as `keep`: the scan, staging and cleanup leave it alone.
+// Tracked files that setup changed (a rewritten lock file) are put back, so
+// they are never counted as the builder's edits.
+async function prepareWorktree({ worktreePath, setupCmd, runSetup }) {
+  if (!setupCmd) return { ok: true, keep: [], restored: [] };
+  const res = await runSetup(setupCmd, worktreePath);
+  if (!res.ok) return { ok: false, keep: [], restored: [], result: res };
+  const changed = await listLeftovers({ worktreePath });
+  const restored = [];
+  const keep = [];
+  for (const f of changed) {
+    const tracked = (await git(worktreePath, ['ls-files', '--error-unmatch', '--', f], { env: { GIT_LITERAL_PATHSPECS: '1' } })).ok;
+    if (tracked) restored.push(f); else keep.push(f);
+  }
+  if (restored.length) await mustGit(worktreePath, ['checkout', '--pathspec-from-file=-', '--pathspec-file-nul'], 'restore files setup changed', { input: `${restored.join('\0')}\0`, env: { GIT_LITERAL_PATHSPECS: '1' } });
+  return { ok: true, keep, restored, result: res };
+}
+
 // Commits what is staged (see stageFiles), never the rest of the worktree.
 async function commitStaged({ worktreePath, message }) {
   const nothing = (await git(worktreePath, ['diff', '--cached', '--quiet'])).ok;
@@ -363,7 +397,6 @@ async function commitStaged({ worktreePath, message }) {
 // What changed in the worktree after the builder's files were staged: files
 // a test command wrote or changed. keep: paths (folders end in "/") left
 // alone, such as installed dependencies.
-const underAny = (file, prefixes) => prefixes.some(p => (p.endsWith('/') ? file.startsWith(p) : file === p));
 async function listLeftovers({ worktreePath, keep = [] }) {
   const st = await mustGit(worktreePath, ['status', '--porcelain=v1', '-z', '--untracked-files=normal'], 'status');
   const out = [];
@@ -591,6 +624,7 @@ module.exports = {
   commitStaged,
   listLeftovers,
   cleanLeftovers,
+  prepareWorktree,
   commitWorktreeChanges,
   prepareMergeCandidate,
   squashMergeToSource,
