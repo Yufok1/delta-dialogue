@@ -26,12 +26,24 @@ function isForbiddenModel(model) {
   return /(?:^|\/)kilo-auto\/free$/i.test(s);
 }
 
+// Kilo models that Kilo's own list marked free or as training on prompts.
+// Stealth models are free under plain IDs with no ":free", so the ID alone
+// cannot tell. Filled from each Kilo model listing (providers/index.js), and
+// never emptied while the server runs, so a model once seen as free stays so.
+const kiloFlaggedModels = new Set();
+
+function rememberKiloModels(models) {
+  for (const m of models || []) {
+    if (m && m.id && (m.free || m.mayTrain)) kiloFlaggedModels.add(String(m.id).trim().toLowerCase());
+  }
+}
+
 // Free and auto-routed Kilo models may send code anywhere, so they are kept
 // off private and internal repos. A blank Kilo model means Kilo's own default.
 function isFreeKiloModel(provider, model) {
   if (provider !== 'kilo') return false;
   const s = String(model || '').trim();
-  return !s || /:free$/i.test(s) || /(?:^|\/)kilo-auto\//i.test(s);
+  return !s || /:free$/i.test(s) || /(?:^|\/)kilo-auto\//i.test(s) || kiloFlaggedModels.has(s.toLowerCase());
 }
 
 const KNOWN_PROVIDERS = ['claude', 'codex', 'kilo', 'agy'];
@@ -92,6 +104,7 @@ module.exports = {
   DEFAULT_FACTORY_ROLES,
   isForbiddenModel,
   isFreeKiloModel,
+  rememberKiloModels,
   validateRoute,
   pickReviewer,
   classifyQuotaError,

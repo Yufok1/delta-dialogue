@@ -14,6 +14,7 @@ const { resolveCommand } = require('./resolve');
 const { runJsonLines, killTree } = require('./process');
 const { AUTH_RE, isBlockedModel, isValidEffort, stripAnsi } = require('./common');
 const { TALK_WORKSPACE } = require('./workspace');
+const { rememberKiloModels } = require('../factory/router');
 
 const PROVIDERS = {
   claude: require('./claude'),
@@ -153,7 +154,7 @@ function captureOutput(file, args, env, opts = {}) {
   });
 }
 
-async function fetchModels(s) {
+async function fetchModels(s, { refresh = false } = {}) {
   if (s.staticModels) return { models: s.staticModels.map(m => ({ free: false, ...m })), note: '' };
   if (s.readModels) {
     try {
@@ -166,7 +167,8 @@ async function fetchModels(s) {
   const cmd = resolveCommand(s);
   if (!cmd.found) return { models: [], note: `${s.name} CLI was not found.` };
   const env = s.env({ ...process.env }, { mode: 'talk' });
-  const run = await captureOutput(cmd.file, [...cmd.args, ...s.modelsArgs], env, 120000);
+  const listArgs = refresh && s.modelsRefreshArgs ? s.modelsRefreshArgs : s.modelsArgs;
+  const run = await captureOutput(cmd.file, [...cmd.args, ...listArgs], env, 120000);
   const models = s.parseModels(run.stdout);
   if (!models.length) {
     return { models, note: `${s.name} did not list any models${run.code ? ` (exit ${run.code})` : ''}. ${stderrText(run.stderr)}`.trim() };
@@ -174,16 +176,30 @@ async function fetchModels(s) {
   return { models, note: '' };
 }
 
+// The last list each provider returned, kept so that a failed refresh can
+// still show it (marked as old) instead of nothing.
+const lastGoodModels = new Map();
+
 async function listModels(id, { refresh = false } = {}) {
   const s = spec(id);
   const hit = modelsCache.get(id);
   if (!refresh && hit && Date.now() - hit.at < MODELS_TTL) return hit.value;
-  const pending = fetchModels(s).catch(e => ({ models: [], note: `Could not list ${s.name} models: ${e.message}` })).then(r => {
+  const pending = fetchModels(s, { refresh }).catch(e => ({ models: [], note: `Could not list ${s.name} models: ${e.message}` })).then(r => {
     // efforts: the thinking levels for the default model or a typed ID.
-    const value = { provider: id, models: r.models.filter(m => m && m.id && !isBlockedModel(m.id)), efforts: s.efforts || [], note: r.note };
+    const value = { provider: id, models: r.models.filter(m => m && m.id && !isBlockedModel(m.id)), efforts: s.efforts || [], note: r.note, fetchedAt: new Date().toISOString() };
+    if (value.models.length) {
+      modelsCache.set(id, { at: Date.now(), value });
+      lastGoodModels.set(id, value);
+      // The factory keeps free and prompt-training models off private repos.
+      if (id === 'kilo') rememberKiloModels(value.models);
+      return value;
+    }
     // Failures are not cached, so the next request tries again.
-    if (value.models.length) modelsCache.set(id, { at: Date.now(), value });
-    else modelsCache.delete(id);
+    modelsCache.delete(id);
+    const prev = lastGoodModels.get(id);
+    if (prev) {
+      return { ...prev, stale: true, note: `Could not refresh the ${s.name} list just now, so this is the list from ${prev.fetchedAt}. ${value.note || ''}`.trim() };
+    }
     return value;
   });
   modelsCache.set(id, { at: Date.now(), value: pending });

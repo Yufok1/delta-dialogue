@@ -8,7 +8,7 @@
 // Parser adapted from wow-ai/bridge/agents.js (MIT). See THIRD_PARTY_NOTICES.md.
 
 const path = require('path');
-const { isBlockedModel } = require('./common');
+const { isBlockedModel, stripAnsi } = require('./common');
 
 const AGENT = 'delta-council';
 // `kilo debug agent` shows a webfetch tool but no websearch tool here, so a
@@ -88,6 +88,10 @@ function folderMode(folder) {
 
 function councilEnv(env, persona, mode = 'talk', folder = '', mcpConfig = null) {
   delete env.OPENROUTER_API_KEY;
+  // Kilo hides models it marks "alpha" (new, preview and stealth models)
+  // unless this is set. It is set for listing and for turns alike, so every
+  // model Kilo lists can also be run.
+  env.KILO_ENABLE_EXPERIMENTAL_MODELS = '1';
   let content = {};
   if (env.KILO_CONFIG_CONTENT) { try { content = JSON.parse(env.KILO_CONFIG_CONTENT) || {}; } catch { content = {}; } }
   content.disabled_providers = [...new Set([...(Array.isArray(content.disabled_providers) ? content.disabled_providers : []), 'openrouter'])];
@@ -123,12 +127,23 @@ function councilEnv(env, persona, mode = 'talk', folder = '', mcpConfig = null) 
 // details as indented JSON, including `variants`: the thinking levels that
 // model accepts (`--variant`). They differ from model to model. Plain
 // `kilo models kilo` output (IDs only) is understood too.
-// Only Kilo's own `kilo/...` IDs are offered, never OpenRouter ones, and not
-// kilo/kilo-auto/free, which Delta Dialogue refuses everywhere.
+// The list is Kilo's own, fetched live from Kilo's gateway and models.dev each
+// time it is asked; nothing here names a model. Only Kilo's own `kilo/...` IDs
+// are offered, never OpenRouter ones, and not kilo/kilo-auto/free, which
+// Delta Dialogue refuses everywhere.
+// A model is free when Kilo says so (isFree, or a price of 0), not only when
+// its ID ends in ":free": stealth models are free under their plain ID.
+// mayTrain: Kilo says the provider may keep and train on prompts.
+function isZeroCost(cost) {
+  if (!cost || typeof cost !== 'object') return false;
+  return Number(cost.input) === 0 && Number(cost.output) === 0;
+}
+
 function parseModels(stdout) {
   const entries = [];
   let cur = null;
-  for (const line of String(stdout || '').split(/\r?\n/)) {
+  for (const raw of String(stdout || '').split(/\r?\n/)) {
+    const line = stripAnsi(raw);
     if (/^[^\s{}\]]/.test(line)) {
       cur = { id: line.trim(), body: [] };
       entries.push(cur);
@@ -144,6 +159,8 @@ function parseModels(stdout) {
       try {
         const info = JSON.parse(body.join('\n'));
         if (info && info.variants && typeof info.variants === 'object') m.efforts = Object.keys(info.variants);
+        if (info && (info.isFree === true || isZeroCost(info.cost))) m.free = true;
+        if (info && info.mayTrainOnYourPrompts === true) m.mayTrain = true;
       } catch {}
     }
     out.push(m);
@@ -161,6 +178,8 @@ module.exports = {
   statusArgs: ['profile'],
   // Listing runs with the same OpenRouter-disabled environment as a turn.
   modelsArgs: ['models', 'kilo', '--verbose'],
+  // A refresh the user asks for also makes Kilo reload its models.dev cache.
+  modelsRefreshArgs: ['models', 'kilo', '--verbose', '--refresh'],
   parseModels,
   // Kilo's levels depend on the model, so there is no list for an unknown one.
   efforts: [],

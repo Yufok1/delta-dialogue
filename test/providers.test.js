@@ -158,6 +158,69 @@ test('kilo env: openrouter disabled, key removed, web research only, persona kep
   assert.match(agent.prompt, /Architect/);
 });
 
+test('kilo env: experimental (alpha, stealth) models are shown and runnable', () => {
+  assert.strictEqual(PROVIDERS.kilo.env({}, { mode: 'talk' }).KILO_ENABLE_EXPERIMENTAL_MODELS, '1');
+  assert.strictEqual(PROVIDERS.kilo.env({}, { mode: 'build' }).KILO_ENABLE_EXPERIMENTAL_MODELS, '1');
+});
+
+test('kilo model list: free comes from Kilo\'s own data, not only a ":free" ID', () => {
+  const out = PROVIDERS.kilo.parseModels([
+    '\x1b[1mModels cache refreshed\x1b[0m',
+    'kilo/lab/plain-id-free',
+    '{ "id": "lab/plain-id-free", "isFree": true, "mayTrainOnYourPrompts": true, "variants": { "low": {}, "xhigh": {} } }',
+    'kilo/lab/zero-cost',
+    '{ "id": "lab/zero-cost", "cost": { "input": 0, "output": 0 } }',
+    'kilo/lab/paid',
+    '{ "id": "lab/paid", "isFree": false, "cost": { "input": 3, "output": 15 } }',
+  ].join('\n'));
+  assert.deepStrictEqual(out, [
+    { id: 'kilo/lab/plain-id-free', label: 'lab/plain-id-free', free: true, efforts: ['low', 'xhigh'], mayTrain: true },
+    { id: 'kilo/lab/zero-cost', label: 'lab/zero-cost', free: true },
+    { id: 'kilo/lab/paid', label: 'lab/paid', free: false },
+  ]);
+  assert.deepStrictEqual(PROVIDERS.kilo.modelsRefreshArgs, ['models', 'kilo', '--verbose', '--refresh']);
+});
+
+test('kilo model list: live from the CLI, refresh reloads Kilo\'s cache, a failed refresh keeps the last list', { skip: process.platform === 'win32' }, async () => {
+  const { listModels } = require('../server/providers');
+  const { validateRoute } = require('../server/factory/router');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-kilo-models-'));
+  const log = path.join(dir, 'args.log');
+  const mode = path.join(dir, 'mode');
+  fs.writeFileSync(mode, 'ok');
+  const script = path.join(dir, 'kilo');
+  fs.writeFileSync(script, [
+    '#!/usr/bin/env node',
+    'const fs = require("fs");',
+    `fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ args: process.argv.slice(2), exp: process.env.KILO_ENABLE_EXPERIMENTAL_MODELS }) + "\\n");`,
+    `if (fs.readFileSync(${JSON.stringify(mode)}, "utf8") !== "ok") { console.error("gateway unreachable"); process.exit(1); }`,
+    'console.log("kilo/lab/new-stealth");',
+    'console.log(JSON.stringify({ id: "lab/new-stealth", isFree: true }, null, 2));',
+  ].join('\n'));
+  fs.chmodSync(script, 0o755);
+  const oldPath = process.env.PATH;
+  process.env.PATH = `${dir}${path.delimiter}${oldPath}`;
+  try {
+    const first = await listModels('kilo', { refresh: true });
+    assert.deepStrictEqual(first.models.map(m => [m.id, m.free]), [['kilo/lab/new-stealth', true]]);
+    const calls = fs.readFileSync(log, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    assert.deepStrictEqual(calls[0].args, ['models', 'kilo', '--verbose', '--refresh']);
+    assert.strictEqual(calls[0].exp, '1');
+    // A plain-ID free model is kept off private repos like any ":free" one.
+    assert.strictEqual(validateRoute({ provider: 'kilo', model: 'kilo/lab/new-stealth', privacyTier: 'private' }).ok, false);
+    assert.strictEqual(validateRoute({ provider: 'kilo', model: 'kilo/lab/new-stealth', privacyTier: 'public' }).ok, true);
+
+    fs.writeFileSync(mode, 'fail');
+    const second = await listModels('kilo', { refresh: true });
+    assert.strictEqual(second.stale, true);
+    assert.deepStrictEqual(second.models.map(m => m.id), ['kilo/lab/new-stealth']);
+    assert.match(second.note, /Could not refresh the Kilo list/);
+  } finally {
+    process.env.PATH = oldPath;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('claude args: web tools only, no MCP, persona and resume passed through', () => {
   const a = PROVIDERS.claude.args({ model: 'sonnet', session: 's1', persona: 'Be brief.' });
   assert.deepStrictEqual(a.slice(a.indexOf('--tools'), a.indexOf('--tools') + 2), ['--tools', 'WebSearch,WebFetch']);

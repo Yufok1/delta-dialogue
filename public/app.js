@@ -3,8 +3,6 @@
   const $ = id => document.getElementById(id);
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
-  const KILO_DEFAULT_MODEL = 'kilo/nvidia/nemotron-3.5-lightning:free';
-
   const state = {
     models: {},
     rolePickers: {},
@@ -135,7 +133,10 @@
           seat[el.dataset.k] = el.value;
           if (el.dataset.k === 'provider') {
             // A model ID belongs to one CLI, so switching CLI resets it.
-            seat.model = el.value === 'kilo' ? KILO_DEFAULT_MODEL : '';
+            // For Kilo that is the first free model in Kilo's live list (its
+            // own default may be the refused kilo-auto/free); no model is
+            // named here, so the choice follows whatever Kilo offers today.
+            seat.model = el.value === 'kilo' ? firstFreeModel('kilo') : '';
             seat.effort = '';
             renderSeats();
           } else if (el.dataset.k === 'personaMode') {
@@ -192,7 +193,7 @@
     stream.scrollTop = stream.scrollHeight;
   }
 
-  // "kilo · kilo/nvidia/nemotron-...:free", so every reply says which model wrote it.
+  // "kilo · kilo/maker/model:free", so every reply says which model wrote it.
   const seatModel = ev => (ev.provider ? `${ev.provider} · ${ev.model || 'default model'}${ev.effort ? ` · thinking: ${ev.effort}` : ''}` : '');
   const seatMeta = (ev, tail) => [seatModel(ev), `Round ${ev.round}`, tail].filter(Boolean).join(' · ');
   // Seats' CLIs and models by seat name, so streaming text can be labelled too.
@@ -809,17 +810,41 @@
   // then "Other (type an ID)..." for anything not listed.
   const CUSTOM = '__custom__';
 
-  async function loadModelList(provider) {
+  // Lists come live from each CLI (Kilo: its gateway and models.dev). The
+  // server keeps a list 10 minutes; "Refresh models" asks again at once, and
+  // open pages re-check every 10 minutes. If a refresh fails, the last list
+  // stays, marked as old, rather than any built-in one.
+  const MODEL_RECHECK_MS = 10 * 60 * 1000;
+  const modelIds = info => (info && info.models ? info.models.map(m => `${m.id}|${m.free ? 1 : 0}`).join('\n') : '');
+
+  async function loadModelList(provider, refresh = false) {
+    const before = state.models[provider];
     try {
-      const data = await api(`/api/models?provider=${provider}`);
+      const data = await api(`/api/models?provider=${provider}${refresh ? '&refresh=1' : ''}`);
       state.models[provider] = { models: data.models || [], efforts: data.efforts || [], note: data.note || '' };
     } catch (err) {
-      state.models[provider] = { models: [], note: `Could not load ${provider} models: ${err.message}` };
+      state.models[provider] = before && before.models.length
+        ? { ...before, note: `Could not refresh ${provider} models (${err.message}); showing the last list.` }
+        : { models: [], note: `Could not load ${provider} models: ${err.message}` };
     }
-    // Rebuild the dropdowns that were waiting for this list.
+    // Rebuild the dropdowns that were waiting for this list, but only when it
+    // changed, so a periodic re-check never resets a seat being edited.
+    if (before && modelIds(before) === modelIds(state.models[provider]) && before.note === state.models[provider].note) return;
     if (state.seats.some(s => s.provider === provider)) renderSeats();
     for (const id of ROLE_SELECTS) if ($(id).value === provider) mountRolePicker(id);
   }
+
+  function firstFreeModel(provider) {
+    const info = state.models[provider];
+    const m = info && info.models.find(x => x.free);
+    return m ? m.id : '';
+  }
+
+  const MODEL_PROVIDERS = ['claude', 'codex', 'agy', 'kilo'];
+  $('refresh-models').onclick = () => MODEL_PROVIDERS.forEach(p => loadModelList(p, true));
+  setInterval(() => {
+    if (document.visibilityState === 'visible') MODEL_PROVIDERS.forEach(p => loadModelList(p));
+  }, MODEL_RECHECK_MS);
 
   function modelGroup(provider, m) {
     if (m.free) return 'Free (Public repos only in the factory)';
@@ -962,7 +987,7 @@
     $(id).addEventListener('change', () => mountRolePicker(id));
     mountRolePicker(id);
   }
-  ['claude', 'codex', 'agy', 'kilo'].forEach(p => loadModelList(p));
+  MODEL_PROVIDERS.forEach(p => loadModelList(p));
 
   renderSeats();
   loadStatus();
