@@ -30,7 +30,7 @@ Council Browser UI and Coding Factory Milestone v0.1 are implemented with zero n
 
 ## Requirements
 
-- Node.js 22 or newer
+- Node.js 22.13 or newer (the factory's pool uses `node:sqlite`, which needs no flag from 22.13 on)
 - Whichever of these CLIs you want to seat, installed and signed in:
   - Claude Code (`claude`)
   - OpenAI Codex (`npm install -g @openai/codex`)

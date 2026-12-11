@@ -5,7 +5,7 @@
   "description": "A council of AI agents (Claude, Codex, Kilo, Antigravity) talking to each other in your browser.",
   "license": "MIT",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13"
   },
   "scripts": {
     "start": "node server/index.js",
