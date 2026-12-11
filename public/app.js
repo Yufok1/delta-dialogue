@@ -705,6 +705,11 @@
     const run = await api(`/api/factory/runs/${runId}`);
     $('factory-badge').textContent = run.status;
     setStage(run.status === 'awaiting_approval' ? 'awaiting_approval' : run.stage);
+    // A failed run whose plan can be reused offers a retry of only what failed.
+    const retryBtn = $('retry-factory');
+    retryBtn.classList.toggle('hidden', !run.retry);
+    retryBtn.disabled = !run.retry;
+    if (run.retry) retryBtn.textContent = run.retry.kept.length ? `Retry failed tasks (keeps ${run.retry.kept.join(', ')})` : 'Retry failed tasks';
 
     const gate = $('merge-gate');
     if (run.status === 'awaiting_approval' && run.candidate) {
@@ -765,6 +770,8 @@
     else if (ev.type === 'context_warning') appendFactoryLog(`[warning] agents work in ${ev.workDir}, where they can read ${ev.files.join(', ')}. Their work may be shaped by those files.`);
     else if (ev.type === 'verify_combined') appendFactoryLog(`[gate:${ev.taskId}] no check of its own; checked with ${ev.cmd} on all tasks combined`);
     else if (ev.type === 'combined_retry') appendFactoryLog(`[merge_queue] ${ev.cmd} failed on the combined result; another attempt for ${ev.taskIds.join(', ')}`);
+    else if (ev.type === 'retry_started') appendFactoryLog(`[retry] same plan; kept work for ${ev.kept.join(', ') || 'no task'}; building again: ${ev.rebuilt.join(', ')}`);
+    else if (ev.type === 'work_kept') appendFactoryLog(`[retry] ${ev.failedTaskId} failed; the passing work of ${ev.taskIds.join(', ')} is kept, so "Retry failed tasks" builds only what failed`);
     else if (ev.type === 'verify_skipped') appendFactoryLog(`[gate:${ev.taskId}] no test command; nothing was run`);
     else if (ev.type === 'merge_gate' && ev.noTests && ev.ok) appendFactoryLog('[merge_queue] merged; no test command, so nothing was run');
     else if (ev.type === 'merge_gate') appendFactoryLog(`[merge_queue] ${ev.cmd} -> ${ev.ok ? 'PASS' : ev.conflict ? 'CONFLICT' : ev.empty ? 'NO CHANGES' : 'FAIL'}${ev.ok || !ev.output ? '' : `\n${ev.output}`}`);
@@ -858,15 +865,36 @@
           reviewer: $('f-rev').value === 'auto' ? null : mkSeat('reviewer', 'f-rev'),
         },
       });
-      state.factoryRunId = runId;
-      $('factory-badge').textContent = 'running';
-      $('start-factory').disabled = true;
-      $('stop-factory').disabled = false;
-      if (state.factoryEs) state.factoryEs.close();
-      state.factoryEs = new EventSource(`/api/factory/runs/${runId}/events`);
-      state.factoryEs.onmessage = m => handleFactoryEvent(JSON.parse(m.data));
-      loadFactoryRuns();
+      watchFactoryRun(runId);
     } catch (err) {
+      showError('factory-error', err.message);
+    }
+  };
+
+  // Follows a run that just started: its events stream into the log.
+  function watchFactoryRun(runId) {
+    state.factoryRunId = runId;
+    $('factory-badge').textContent = 'running';
+    $('start-factory').disabled = true;
+    $('stop-factory').disabled = false;
+    $('retry-factory').classList.add('hidden');
+    if (state.factoryEs) state.factoryEs.close();
+    state.factoryEs = new EventSource(`/api/factory/runs/${runId}/events`);
+    state.factoryEs.onmessage = m => handleFactoryEvent(JSON.parse(m.data));
+    loadFactoryRuns();
+  }
+
+  $('retry-factory').onclick = async () => {
+    if (!state.factoryRunId) return;
+    showError('factory-error', '');
+    $('retry-factory').disabled = true;
+    try {
+      const { runId } = await api(`/api/factory/runs/${state.factoryRunId}/retry`, { method: 'POST' });
+      $('factory-log').textContent = '';
+      $('merge-gate').classList.add('hidden');
+      watchFactoryRun(runId);
+    } catch (err) {
+      $('retry-factory').disabled = false;
       showError('factory-error', err.message);
     }
   };

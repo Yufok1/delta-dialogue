@@ -439,3 +439,88 @@ test('http factory run: a blank test command is looked up, and running with none
     try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch {}
   }
 });
+
+test('http factory retry: a failed run keeps the passing work, survives a restart, and retries only the failed task once', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-retry-http-'));
+  const sourceRepo = path.join(root, 'source');
+  fs.mkdirSync(path.join(sourceRepo, 'src'), { recursive: true });
+  fs.mkdirSync(path.join(sourceRepo, 'test'));
+  fs.writeFileSync(path.join(sourceRepo, 'src', 'add.js'), 'exports.add = (a, b) => a - b;\n');
+  fs.writeFileSync(path.join(sourceRepo, 'src', 'mul.js'), 'exports.mul = (a, b) => a + b;\n');
+  fs.writeFileSync(path.join(sourceRepo, 'test', 'add.test.js'), 'require("assert").strictEqual(require("../src/add").add(2, 3), 5);\n');
+  fs.writeFileSync(path.join(sourceRepo, 'test', 'mul.test.js'), 'require("assert").strictEqual(require("../src/mul").mul(2, 3), 6);\n');
+  for (const args of [['init', '-b', 'main'], ['config', 'user.name', 'T'], ['config', 'user.email', 't@local'], ['add', '-A'], ['commit', '-m', 'base']]) {
+    spawnSync('git', args, { cwd: sourceRepo, windowsHide: true });
+  }
+  let fixMul = false;
+  const turns = [];
+  const options = {
+    factoryDir: path.join(root, 'factory'),
+    reportsDir: path.join(root, 'reports'),
+    councilsDir: path.join(root, 'councils'),
+    workhorseLogPath: path.join(root, 'live.log'),
+    runTurn: async ({ prompt, cwd }) => {
+      if (prompt.includes('Milestone v0.1 Planner')) {
+        turns.push('planner');
+        return { ok: true, kind: 'ok', ms: 1, text: JSON.stringify({ status: 'OK', tasks: [
+          { id: 't-add', title: 'Fix add', outcome: 'a + b', ownedGlobs: ['src/add.js'], verifyCmd: 'node test/add.test.js' },
+          { id: 't-mul', title: 'Fix mul', outcome: 'a * b', ownedGlobs: ['src/mul.js'], verifyCmd: 'node test/mul.test.js' },
+        ] }) };
+      }
+      if (prompt.includes('blind independent code Reviewer')) return { ok: true, kind: 'ok', ms: 1, text: JSON.stringify({ summary: 'fine', findings: [] }) };
+      if (prompt.includes('[t-add]')) {
+        turns.push('t-add');
+        fs.writeFileSync(path.join(cwd, 'src', 'add.js'), 'exports.add = (a, b) => a + b;\n');
+      } else {
+        turns.push('t-mul');
+        fs.writeFileSync(path.join(cwd, 'src', 'mul.js'), fixMul ? 'exports.mul = (a, b) => a * b;\n' : 'exports.mul = (a, b) => a * b + 1;\n');
+      }
+      return { ok: true, kind: 'ok', ms: 1, text: 'done' };
+    },
+  };
+  let app = createAppServer(options);
+  let { url } = await app.start({ port: 0 });
+  const getRun = id => fetch(`${url}/api/factory/runs/${id}`).then(r => r.json());
+  const settled = id => waitFor(async () => {
+    const r = await getRun(id);
+    return r.status !== 'running' ? r : null;
+  }, 90000);
+  try {
+    const { runId } = await fetch(`${url}/api/factory/runs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ goal: 'Fix add and mul', sourceRepo, verifyCmd: 'node test/add.test.js', builders: [{ provider: 'agy' }, { provider: 'codex' }], reviewer: { provider: 'claude' } }),
+    }).then(r => r.json());
+    const failed = await settled(runId);
+    assert.notStrictEqual(failed.status, 'awaiting_approval');
+    assert.deepStrictEqual(failed.retry, { kept: ['t-add'], tasks: ['t-add', 't-mul'] });
+
+    // The kept work outlives a restart.
+    await app.close();
+    app = createAppServer(options);
+    ({ url } = await app.start({ port: 0 }));
+    assert.deepStrictEqual((await getRun(runId)).retry, { kept: ['t-add'], tasks: ['t-add', 't-mul'] });
+
+    fixMul = true;
+    turns.length = 0;
+    const retryRes = await fetch(`${url}/api/factory/runs/${runId}/retry`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+    assert.strictEqual(retryRes.status, 201);
+    const { runId: retryId } = await retryRes.json();
+    const again = await fetch(`${url}/api/factory/runs/${runId}/retry`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+    assert.strictEqual(again.status, 409);
+    assert.match((await again.json()).error, new RegExp(retryId));
+    const old = await getRun(runId);
+    assert.strictEqual(old.retry, null);
+    assert.strictEqual(old.retriedBy, retryId);
+
+    const done = await settled(retryId);
+    assert.strictEqual(done.status, 'awaiting_approval', done.reason);
+    assert.strictEqual(done.retryOf, runId);
+    assert.deepStrictEqual(turns, ['t-mul']);
+    assert.match(done.candidate.diff, /a \+ b/);
+    assert.match(done.candidate.diff, /a \* b;/);
+  } finally {
+    await app.close();
+    try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch {}
+  }
+});

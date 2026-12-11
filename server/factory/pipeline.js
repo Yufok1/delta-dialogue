@@ -27,6 +27,7 @@ const {
   prepareWorktree,
   prepareMergeCandidate,
   squashMergeToSource,
+  branchHead,
 } = require('./worktrees');
 const path = require('path');
 const { inheritedContext } = require('../providers/workspace');
@@ -401,6 +402,10 @@ async function runFactoryGoal({
   reviewer,
   fallback = DEFAULT_FACTORY_ROLES.fallback,
   maxRetries = 2,
+  // Retry of a failed run: { baseSha, tasks, kept: [{ taskId, agentId,
+  // provider, model, branch, sha }] }. The plan is reused, and tasks whose
+  // builders passed keep their work; only the others are built again.
+  retryFrom = null,
   store,
   mcp,
   runTurn = defaultRunTurn,
@@ -560,76 +565,95 @@ async function runFactoryGoal({
     if (inherited.length) emit('context_warning', { workDir, files: inherited });
     const poolHits = store ? store.searchPool({ query: goal, status: 'verified', limit: 6 }) : [];
 
-    // 2. Stage 1: Planner
-    emit('stage', { stage: 'planner' });
-    // The planner reads the code it plans for: a read-only turn in its own
-    // checkout of the exact commit the run builds on. (The clone's own
-    // checkout is whatever it was first cloned at, and fetch never moves it.)
-    const planWt = await createTaskWorktree({
-      factoryRepo: clone.factoryRepo,
-      factoryDir: clone.factoryDir,
-      workDir,
-      baseSha: clone.baseSha,
-      runId,
-      taskId: 'planner',
-    });
-    owned.push({ worktreePath: planWt.worktreePath, branch: planWt.branch });
-    const planAttempt = await invokeWithQuotaFallback({
-      role: 'planner',
-      agentId: 'planner',
-      provider: planner.provider,
-      model: planner.model,
-      effort: planner.effort,
-      cwd: planWt.worktreePath,
-      mode: 'review',
-      prompt: buildPlannerPrompt({ goal, poolHits, verifyCmd }),
-    });
-    owned.splice(owned.findIndex(o => o.branch === planWt.branch), 1);
-    await removeWorktree({ factoryRepo: clone.factoryRepo, worktreePath: planWt.worktreePath, branch: planWt.branch });
-    const planRes = planAttempt.res;
-    if (aborted()) return await fail('aborted', 'Stopped by the operator.');
-    if (!planRes.ok) return await fail('planner_failed', planRes.text);
-
-    let plan;
-    try {
-      plan = parseJsonBlock(planRes.text);
-    } catch (e) {
-      return await fail('planner_invalid', e.message);
-    }
-    if (plan.status === 'SPEC_CONFLICT') {
-      emit('spec_conflict', { source: 'planner', reason: plan.reason });
-      return await fail('spec_conflict', plan.reason);
-    }
-
-    const tasks = Array.isArray(plan.tasks) ? plan.tasks : [];
-    if (!tasks.length) return await fail('planner_invalid', 'Planner emitted zero tasks.');
-    // The planner is told "at most 2". More is a bad plan, reported in full, never cut down.
-    if (tasks.length > 2) return await fail('planner_invalid', `Planner emitted ${tasks.length} tasks; the factory runs at most 2. Its full plan:\n${JSON.stringify(plan, null, 2)}`);
-    const ids = new Set();
-    for (const [i, t] of tasks.entries()) {
-      if (!t || typeof t !== 'object') return await fail('planner_invalid', `Task ${i + 1} is not an object.`);
-      t.id = String(t.id || `t${i + 1}`);
-      if (ids.has(t.id)) t.id = `${t.id}-${i + 1}`;
-      ids.add(t.id);
-      for (const key of ['ownedGlobs', 'readOnlyGlobs']) {
-        const norm = await normalizeScopeGlobs(Array.isArray(t[key]) ? t[key].map(String) : [], { repoDir: clone.factoryRepo, baseSha: clone.baseSha });
-        if (!norm.ok) return await fail('planner_invalid', `Task ${t.id} ${key}: ${norm.reason}`);
-        t[key] = norm.globs;
+    let tasks;
+    const keptWork = new Map();
+    if (retryFrom) {
+      // The kept branches now belong to this run: a failure cleans them up
+      // unless it keeps them again for another retry.
+      for (const k of retryFrom.kept || []) if (k.branch) owned.push({ worktreePath: '', branch: k.branch });
+      // Only the same commit makes the kept work and the plan still fit.
+      if (clone.baseSha !== retryFrom.baseSha) {
+        return await fail('base_moved', `The repo has moved on since the failed run (it was at ${String(retryFrom.baseSha).slice(0, 10)}, now ${clone.baseSha.slice(0, 10)}), so its plan and kept work may no longer fit. Start a new run.`);
       }
-      // No owned files means the whole repo, which is only safe when one
-      // builder works alone; two builders without scopes would collide.
-      if (!t.ownedGlobs.length) {
-        if (tasks.length > 1) return await fail('planner_invalid', `Task ${t.id} has no owned files; with two tasks each one needs its own file scope.`);
-        t.ownedGlobs = ['**'];
+      for (const k of retryFrom.kept || []) {
+        const head = await branchHead(clone.factoryRepo, k.branch);
+        if (head !== k.sha) return await fail('error', `The work kept for ${k.taskId} (branch ${k.branch}) is gone or has changed. Start a new run.`);
+        keptWork.set(k.taskId, k);
       }
-      if (t.verifyCmd && noTests) {
-        emit('command_rejected', { role: 'planner', taskId: t.id, cmd: String(t.verifyCmd), reason: 'This run has no test command, so task checks are not run.' });
-        t.verifyCmd = '';
-      } else if (t.verifyCmd) {
-        const cmdCheck = validateShellCommand(t.verifyCmd, { operatorCmd: verifyCmd });
-        if (!cmdCheck.ok) {
-          emit('command_rejected', { role: 'planner', taskId: t.id, cmd: String(t.verifyCmd), reason: cmdCheck.reason, fallbackCmd: verifyCmd });
+      tasks = JSON.parse(JSON.stringify(retryFrom.tasks || []));
+      emit('retry_started', { kept: [...keptWork.keys()], rebuilt: tasks.filter(t => !keptWork.has(t.id)).map(t => t.id) });
+    } else {
+      // 2. Stage 1: Planner
+      emit('stage', { stage: 'planner' });
+      // The planner reads the code it plans for: a read-only turn in its own
+      // checkout of the exact commit the run builds on. (The clone's own
+      // checkout is whatever it was first cloned at, and fetch never moves it.)
+      const planWt = await createTaskWorktree({
+        factoryRepo: clone.factoryRepo,
+        factoryDir: clone.factoryDir,
+        workDir,
+        baseSha: clone.baseSha,
+        runId,
+        taskId: 'planner',
+      });
+      owned.push({ worktreePath: planWt.worktreePath, branch: planWt.branch });
+      const planAttempt = await invokeWithQuotaFallback({
+        role: 'planner',
+        agentId: 'planner',
+        provider: planner.provider,
+        model: planner.model,
+        effort: planner.effort,
+        cwd: planWt.worktreePath,
+        mode: 'review',
+        prompt: buildPlannerPrompt({ goal, poolHits, verifyCmd }),
+      });
+      owned.splice(owned.findIndex(o => o.branch === planWt.branch), 1);
+      await removeWorktree({ factoryRepo: clone.factoryRepo, worktreePath: planWt.worktreePath, branch: planWt.branch });
+      const planRes = planAttempt.res;
+      if (aborted()) return await fail('aborted', 'Stopped by the operator.');
+      if (!planRes.ok) return await fail('planner_failed', planRes.text);
+
+      let plan;
+      try {
+        plan = parseJsonBlock(planRes.text);
+      } catch (e) {
+        return await fail('planner_invalid', e.message);
+      }
+      if (plan.status === 'SPEC_CONFLICT') {
+        emit('spec_conflict', { source: 'planner', reason: plan.reason });
+        return await fail('spec_conflict', plan.reason);
+      }
+
+      tasks = Array.isArray(plan.tasks) ? plan.tasks : [];
+      if (!tasks.length) return await fail('planner_invalid', 'Planner emitted zero tasks.');
+      // The planner is told "at most 2". More is a bad plan, reported in full, never cut down.
+      if (tasks.length > 2) return await fail('planner_invalid', `Planner emitted ${tasks.length} tasks; the factory runs at most 2. Its full plan:\n${JSON.stringify(plan, null, 2)}`);
+      const ids = new Set();
+      for (const [i, t] of tasks.entries()) {
+        if (!t || typeof t !== 'object') return await fail('planner_invalid', `Task ${i + 1} is not an object.`);
+        t.id = String(t.id || `t${i + 1}`);
+        if (ids.has(t.id)) t.id = `${t.id}-${i + 1}`;
+        ids.add(t.id);
+        for (const key of ['ownedGlobs', 'readOnlyGlobs']) {
+          const norm = await normalizeScopeGlobs(Array.isArray(t[key]) ? t[key].map(String) : [], { repoDir: clone.factoryRepo, baseSha: clone.baseSha });
+          if (!norm.ok) return await fail('planner_invalid', `Task ${t.id} ${key}: ${norm.reason}`);
+          t[key] = norm.globs;
+        }
+        // No owned files means the whole repo, which is only safe when one
+        // builder works alone; two builders without scopes would collide.
+        if (!t.ownedGlobs.length) {
+          if (tasks.length > 1) return await fail('planner_invalid', `Task ${t.id} has no owned files; with two tasks each one needs its own file scope.`);
+          t.ownedGlobs = ['**'];
+        }
+        if (t.verifyCmd && noTests) {
+          emit('command_rejected', { role: 'planner', taskId: t.id, cmd: String(t.verifyCmd), reason: 'This run has no test command, so task checks are not run.' });
           t.verifyCmd = '';
+        } else if (t.verifyCmd) {
+          const cmdCheck = validateShellCommand(t.verifyCmd, { operatorCmd: verifyCmd });
+          if (!cmdCheck.ok) {
+            emit('command_rejected', { role: 'planner', taskId: t.id, cmd: String(t.verifyCmd), reason: cmdCheck.reason, fallbackCmd: verifyCmd });
+            t.verifyCmd = '';
+          }
         }
       }
     }
@@ -800,21 +824,40 @@ async function runFactoryGoal({
       ? s.value
       : { ok: false, status: 'error', taskId: (list[i].task || list[i]).id, reason: s.reason?.message || String(s.reason) }));
 
-    const started = await Promise.allSettled(tasks.map((t, i) => startBuilder(t, i)));
+    // A task whose work was kept from a failed run is not built again.
+    const toBuild = tasks.map((t, i) => [t, i]).filter(([t]) => !keptWork.has(t.id));
+    const started = await Promise.allSettled(toBuild.map(([t, i]) => startBuilder(t, i)));
     const startFailed = started.findIndex(s => s.status !== 'fulfilled');
     if (startFailed >= 0) {
       const err = started[startFailed].reason;
       if (aborted()) return await fail('aborted', 'Stopped by the operator.');
-      return await fail(err instanceof SetupError ? 'setup_failed' : 'error', err instanceof SetupError ? err.message : `[${tasks[startFailed].id}] ${err?.message || String(err)}`);
+      return await fail(err instanceof SetupError ? 'setup_failed' : 'error', err instanceof SetupError ? err.message : `[${toBuild[startFailed][0].id}] ${err?.message || String(err)}`);
     }
     const builders = started.map(s => s.value);
+    const keptResults = tasks.filter(t => keptWork.has(t.id)).map(t => ({ ...keptWork.get(t.id), ok: true, kept: true, task: t, worktreePath: '' }));
 
-    let builderResults = await settleAll(builders, runBuilder);
+    // When a builder fails, the work of the builders that passed their own
+    // check is kept (branch only), so a retry rebuilds only what failed.
+    const failKeepingWork = async (failed, results) => {
+      const kept = results.filter(r => r.ok && r.branch && (r.kept || (!r.combined && (r.task.gateCmd || noTests))));
+      for (const r of kept) {
+        const o = owned.find(x => x.branch === r.branch);
+        if (o) o.branch = '';
+      }
+      const retry = {
+        baseSha: clone.baseSha,
+        tasks: tasks.map(({ gateCmd, ...t }) => t),
+        kept: kept.map(r => ({ taskId: r.taskId, agentId: r.agentId, provider: r.provider, model: r.model || '', branch: r.branch, sha: r.sha })),
+      };
+      if (kept.length) emit('work_kept', { taskIds: kept.map(r => r.taskId), failedTaskId: failed.taskId });
+      return fail(failed.status, `[${failed.taskId}] ${failed.reason}`, { builderResults: results, retry });
+    };
+
+    let builderResults = [...keptResults, ...await settleAll(builders, runBuilder)];
+    builderResults = tasks.map(t => builderResults.find(r => r.taskId === t.id));
     if (aborted()) return await fail('aborted', 'Stopped by the operator.', { builderResults });
     let failedBuilder = builderResults.find(r => !r.ok);
-    if (failedBuilder) {
-      return await fail(failedBuilder.status, `[${failedBuilder.taskId}] ${failedBuilder.reason}`, { builderResults });
-    }
+    if (failedBuilder) return await failKeepingWork(failedBuilder, builderResults);
 
     // 4. Stage 3: Serial merge queue (throwaway worktree, full operator gate).
     // A failed gate goes back to the builders checked on the combined result,
@@ -855,9 +898,7 @@ async function runFactoryGoal({
       if (aborted()) return await fail('aborted', 'Stopped by the operator.', { builderResults });
       builderResults = builderResults.map(r => retried.find(x => x.taskId === r.taskId) || r);
       failedBuilder = retried.find(r => !r.ok);
-      if (failedBuilder) {
-        return await fail(failedBuilder.status, `[${failedBuilder.taskId}] ${failedBuilder.reason}`, { builderResults });
-      }
+      if (failedBuilder) return await failKeepingWork(failedBuilder, builderResults);
     }
 
     // The builders' work now lives on the candidate branch; their worktrees can go.

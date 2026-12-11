@@ -26,6 +26,7 @@ Council Browser UI and Coding Factory Milestone v0.1 are implemented with zero n
 - [x] No time limits: a turn or test command runs until it finishes or you click Stop.
 - [x] Nothing is shortened: agents get whole prompts, diffs, test output and pool entries, and you see whole replies, errors and logs. Prompts go to every CLI on stdin. Builder prompts start with the assigned task and keep it on retries. For oversized Antigravity builder prompts, the complete background and retry output are available in a temporary worktree file. If the task card itself is too large, the factory reports the limit.
 - [x] Factory runs are saved in `data/factory/runs/`. A run waiting for approval survives a restart, and leftovers from runs that died are cleaned up at startup.
+- [x] When one builder fails, the other builder's work that passed its own check is kept. **Retry failed tasks** runs the failed task again on the same plan and settings and builds only what failed, as long as the repo hasn't moved on.
 
 ## Requirements
 

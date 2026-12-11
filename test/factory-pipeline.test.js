@@ -801,3 +801,72 @@ test('a diff too big for an Antigravity reviewer\'s prompt reaches it whole in a
   assert.match(review.text, /Exact end of the change/);
   await result.cleanup();
 });
+
+test('when one builder fails, the other\'s passing work is kept, and a retry builds only the failed task on the same plan', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-retry-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
+  const sourceRepo = path.join(root, 'source');
+  const factoryDir = path.join(root, 'factory');
+  fs.mkdirSync(sourceRepo);
+  createTestRepo(sourceRepo);
+  fs.writeFileSync(path.join(sourceRepo, 'test', 'add.test.js'), 'require("assert").strictEqual(require("../src/add").add(2, 3), 5);\n');
+  fs.writeFileSync(path.join(sourceRepo, 'test', 'mul.test.js'), 'require("assert").strictEqual(require("../src/mul").mul(2, 3), 6);\n');
+  spawnSync('git', ['add', '-A'], { cwd: sourceRepo });
+  spawnSync('git', ['commit', '-m', 'per-file tests'], { cwd: sourceRepo });
+
+  const turns = [];
+  const run = ({ fixMul, retryFrom = null, events = [] }) => runFactoryGoal({
+    goal: 'Fix add and mul', sourceRepo, factoryDir,
+    verifyCmd: 'node test/math.test.js',
+    builders: [{ id: 'b1', provider: 'agy' }, { id: 'b2', provider: 'codex' }],
+    reviewer: { provider: 'claude' },
+    maxRetries: 0,
+    retryFrom,
+    onEvent: ev => events.push(ev),
+    runTurn: async ({ prompt, cwd }) => {
+      if (prompt.includes('Milestone v0.1 Planner')) {
+        turns.push('planner');
+        return { ok: true, text: JSON.stringify({ status: 'OK', tasks: [
+          { id: 't-add', title: 'Fix add', outcome: 'a + b', ownedGlobs: ['src/add.js'], verifyCmd: 'node test/add.test.js' },
+          { id: 't-mul', title: 'Fix mul', outcome: 'a * b', ownedGlobs: ['src/mul.js'], verifyCmd: 'node test/mul.test.js' },
+        ] }) };
+      }
+      if (prompt.includes('blind independent code Reviewer')) return { ok: true, text: JSON.stringify({ summary: 'fine', findings: [] }) };
+      if (prompt.includes('[t-add]')) {
+        turns.push('t-add');
+        fs.writeFileSync(path.join(cwd, 'src', 'add.js'), 'exports.add = (a, b) => a + b;\n');
+      } else {
+        turns.push('t-mul');
+        fs.writeFileSync(path.join(cwd, 'src', 'mul.js'), fixMul ? 'exports.mul = (a, b) => a * b;\n' : 'exports.mul = (a, b) => a * b + 1;\n');
+      }
+      return { ok: true, text: 'done' };
+    },
+  });
+
+  const events1 = [];
+  const first = await run({ fixMul: false, events: events1 });
+  assert.strictEqual(first.ok, false);
+  assert.match(first.reason, /\[t-mul\]/);
+  assert.deepStrictEqual(first.retry.kept.map(k => k.taskId), ['t-add']);
+  assert.deepStrictEqual(first.retry.tasks.map(t => t.id), ['t-add', 't-mul']);
+  assert.ok(events1.some(e => e.type === 'work_kept' && e.failedTaskId === 't-mul'));
+  const factoryRepo = fs.readdirSync(path.join(factoryDir, 'repos')).map(d => path.join(factoryDir, 'repos', d))[0];
+  const branches = () => spawnSync('git', ['branch', '--list', 'factory/*', 'candidate/*'], { cwd: factoryRepo, encoding: 'utf8' }).stdout.trim();
+  // Only the kept branch is left; every worktree is gone.
+  assert.strictEqual(branches().replace(/^[*+ ]+/, ''), first.retry.kept[0].branch);
+
+  turns.length = 0;
+  const events2 = [];
+  const second = await run({ fixMul: true, retryFrom: first.retry, events: events2 });
+  assert.strictEqual(second.status, 'awaiting_approval', second.reason);
+  assert.deepStrictEqual(turns, ['t-mul'], 'no new plan, and the kept task is not built again');
+  assert.ok(events2.some(e => e.type === 'retry_started' && e.kept.join() === 't-add' && e.rebuilt.join() === 't-mul'));
+  assert.match(second.candidate.diff, /a \+ b/);
+  assert.match(second.candidate.diff, /a \* b;/);
+  await second.cleanup();
+  assert.strictEqual(branches(), '', 'the kept branch is cleaned up with the run that used it');
+
+  // A retry after the repo moved on is refused rather than built on old work.
+  const moved = await run({ fixMul: true, retryFrom: { ...first.retry, baseSha: '0'.repeat(40) } });
+  assert.strictEqual(moved.status, 'base_moved');
+});

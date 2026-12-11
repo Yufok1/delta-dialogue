@@ -556,6 +556,13 @@ async function branchExists(factoryRepo, branch) {
   return (await git(factoryRepo, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`])).ok;
 }
 
+// The commit a branch points at, or '' when there is no such branch.
+async function branchHead(factoryRepo, branch) {
+  if (!branch || !fs.existsSync(path.join(factoryRepo, '.git'))) return '';
+  const r = await git(factoryRepo, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`]);
+  return r.ok ? r.stdout : '';
+}
+
 // Runs live in the server's memory, so a run that was in progress when the
 // server stopped can never finish. At startup this removes every worktree and
 // factory/* or candidate/* branch that no restored run still needs, plus
@@ -619,6 +626,7 @@ async function sweepOrphans({ factoryDir, workDir = factoryDir, keepWorktrees = 
 
 module.exports = {
   branchExists,
+  branchHead,
   sweepOrphans,
   PROTECTED_PATTERNS,
   matchGlob,

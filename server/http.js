@@ -452,6 +452,9 @@ function createAppServer({
       candidate: r.candidate || null,
       review: r.review || null,
       resume: rec.status === 'awaiting_approval' && r.resume ? { ...r.resume, owned: [...r.resume.owned] } : null,
+      retry: r.retry || null,
+      retriedBy: rec.retriedBy || '',
+      retryOf: rec.retryOf || '',
     };
     try {
       fs.mkdirSync(runsDir, { recursive: true });
@@ -489,9 +492,13 @@ function createAppServer({
         controller: new AbortController(),
         events: [],
         sseClients: new Set(),
-        result: { tasks: data.tasks || [], builderResults: data.builderResults || [], candidate: data.candidate, review: data.review },
+        result: { tasks: data.tasks || [], builderResults: data.builderResults || [], candidate: data.candidate, review: data.review, retry: data.retry || null },
+        retriedBy: data.retriedBy || '',
+        retryOf: data.retryOf || '',
         createdAt: data.createdAt,
       };
+      // Work kept from a failed run waits for a retry.
+      for (const k of data.retry?.kept || []) keepBranches.push(k.branch);
       if (data.status === 'awaiting_approval') {
         const resume = data.resume;
         if (resume && await branchExists(resume.factoryRepo, resume.candidateBranch)) {
@@ -521,6 +528,76 @@ function createAppServer({
     }
     await sweepOrphans({ factoryDir, workDir, keepWorktrees, keepBranches });
   }
+  // Starts a factory run with checked settings and tracks it.
+  function startRun({ goal, sourceRepo, privacyTier, verifyCmd, noTests, setupCmd, planner, builders, reviewer, retryFrom = null, retryOf = '' }) {
+    const runId = `run-${crypto.randomUUID().slice(0, 8)}`;
+    const controller = new AbortController();
+    const rec = {
+      runId,
+      goal,
+      sourceRepo,
+      privacyTier,
+      seats: { planner, builders, reviewer: reviewer || null },
+      verifyCmd,
+      noTests,
+      setupCmd,
+      retryOf,
+      status: 'running',
+      stage: 'starting',
+      reason: '',
+      controller,
+      events: [],
+      sseClients: new Set(),
+      result: null,
+      createdAt: new Date().toISOString(),
+    };
+    factoryRuns.set(runId, rec);
+
+    rec.done = runFactoryGoal({
+      runId,
+      goal,
+      sourceRepo,
+      factoryDir,
+      workDir,
+      privacyTier,
+      verifyCmd,
+      setupCmd,
+      planner,
+      builders,
+      reviewer,
+      store,
+      mcp,
+      runTurn,
+      runCommand,
+      retryFrom,
+      signal: controller.signal,
+      onEvent: ev => {
+        if (ev.type === 'stage') rec.stage = ev.stage;
+        pushSse(rec, ev);
+      },
+    }).then(result => {
+      rec.result = result;
+      rec.status = result.status;
+      rec.reason = result.reason || '';
+      pushSse(rec, {
+        type: 'run_finished',
+        runId,
+        status: result.status,
+        reason: result.reason || '',
+        diffStat: result.candidate?.diffStat || '',
+        review: result.review || null,
+      });
+      saveRun(rec);
+    }).catch(err => {
+      rec.status = 'error';
+      rec.reason = err.message;
+      pushSse(rec, { type: 'run_error', runId, error: err.message });
+      saveRun(rec);
+    });
+
+    return rec;
+  }
+
   let server = null;
   let boundPort = 0;
   let boundHost = '127.0.0.1';
@@ -889,70 +966,8 @@ function createAppServer({
         if (seatConflict) { sendJson(res, 400, { error: `The ${roleName}: ${seatConflict}` }); return; }
       }
 
-      const runId = `run-${crypto.randomUUID().slice(0, 8)}`;
-      const controller = new AbortController();
-      const rec = {
-        runId,
-        goal,
-        sourceRepo,
-        privacyTier,
-        seats: { planner, builders, reviewer: reviewer || null },
-        verifyCmd,
-        noTests,
-        setupCmd,
-        status: 'running',
-        stage: 'starting',
-        reason: '',
-        controller,
-        events: [],
-        sseClients: new Set(),
-        result: null,
-        createdAt: new Date().toISOString(),
-      };
-      factoryRuns.set(runId, rec);
-
-      rec.done = runFactoryGoal({
-        runId,
-        goal,
-        sourceRepo,
-        factoryDir,
-        workDir,
-        privacyTier,
-        verifyCmd,
-        setupCmd,
-        planner,
-        builders,
-        reviewer,
-        store,
-        mcp,
-        runTurn,
-        runCommand,
-        signal: controller.signal,
-        onEvent: ev => {
-          if (ev.type === 'stage') rec.stage = ev.stage;
-          pushSse(rec, ev);
-        },
-      }).then(result => {
-        rec.result = result;
-        rec.status = result.status;
-        rec.reason = result.reason || '';
-        pushSse(rec, {
-          type: 'run_finished',
-          runId,
-          status: result.status,
-          reason: result.reason || '',
-          diffStat: result.candidate?.diffStat || '',
-          review: result.review || null,
-        });
-        saveRun(rec);
-      }).catch(err => {
-        rec.status = 'error';
-        rec.reason = err.message;
-        pushSse(rec, { type: 'run_error', runId, error: err.message });
-        saveRun(rec);
-      });
-
-      sendJson(res, 201, { runId, status: rec.status });
+      const rec = startRun({ goal, sourceRepo, privacyTier, verifyCmd, noTests, setupCmd, planner, builders, reviewer });
+      sendJson(res, 201, { runId: rec.runId, status: rec.status });
       return;
     }
 
@@ -976,6 +991,9 @@ function createAppServer({
         builderResults: rec.result?.builderResults || [],
         candidate: rec.result?.candidate || null,
         review: rec.result?.review || null,
+        retry: rec.result?.retry ? { kept: rec.result.retry.kept.map(k => k.taskId), tasks: rec.result.retry.tasks.map(t => t.id) } : null,
+        retriedBy: rec.retriedBy || '',
+        retryOf: rec.retryOf || '',
         events: rec.events,
       });
       return;
@@ -986,6 +1004,39 @@ function createAppServer({
       const rec = factoryRuns.get(factoryEvents[1]);
       if (!rec) { sendJson(res, 404, { error: 'Factory run not found' }); return; }
       attachSse(req, res, rec.sseClients, rec.events);
+      return;
+    }
+
+    // Runs a failed run again with its plan and settings, keeping the work of
+    // the builders that passed; only the failed tasks are built again.
+    const factoryRetry = p.match(/^\/api\/factory\/runs\/([^/]+)\/retry$/);
+    if (method === 'POST' && factoryRetry) {
+      const old = factoryRuns.get(factoryRetry[1]);
+      if (!old) { sendJson(res, 404, { error: 'Factory run not found' }); return; }
+      const retry = old.result?.retry;
+      if (!retry) {
+        sendJson(res, 409, { error: old.retriedBy ? `This run was already retried as ${old.retriedBy}.` : 'This run has nothing to retry.' });
+        return;
+      }
+      const seats = old.seats || {};
+      const rec = startRun({
+        goal: old.goal,
+        sourceRepo: old.sourceRepo,
+        privacyTier: old.privacyTier,
+        verifyCmd: old.verifyCmd ?? '',
+        noTests: old.noTests === true,
+        setupCmd: old.setupCmd || '',
+        planner: seats.planner,
+        builders: seats.builders,
+        reviewer: seats.reviewer || undefined,
+        retryFrom: retry,
+        retryOf: old.runId,
+      });
+      // The kept work now belongs to the new run.
+      old.result.retry = null;
+      old.retriedBy = rec.runId;
+      saveRun(old);
+      sendJson(res, 201, { runId: rec.runId, status: rec.status });
       return;
     }
 
