@@ -113,7 +113,9 @@ function attachSse(req, res, clients, history) {
 // Streaming text events carry the whole reply so far, so keeping them would
 // store each long reply hundreds of times. They go to open tabs only; a tab
 // that joins later gets the finished turns.
-const LIVE_ONLY = new Set(['text', 'agent_text']);
+// Live thinking is sent only while it streams too. Steps ("activity") are
+// small and kept, so a page that reconnects still sees what each seat did.
+const LIVE_ONLY = new Set(['text', 'agent_text', 'thinking']);
 
 // A council's log: one JSON line per event (never the streaming text), written
 // as it happens so a crash or restart loses nothing.

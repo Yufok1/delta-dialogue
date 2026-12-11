@@ -199,6 +199,36 @@
   // Seats' CLIs and models by seat name, so streaming text can be labelled too.
   const seatInfo = new Map();
 
+  // A seat's live work while it answers: the steps it takes (searches, pages,
+  // files) and its visible thinking, above its reply. Once the turn ends the
+  // panel folds away under "What it did", still there to open.
+  function workPanel(ev) {
+    const id = `turn-${ev.round}-${ev.member}`;
+    let card = document.getElementById(id);
+    if (!card) {
+      appendMsgCard({ id, title: ev.member, meta: seatMeta({ ...seatInfo.get(ev.member), ...ev }, 'working'), body: '' });
+      card = document.getElementById(id);
+    }
+    let panel = card.querySelector('.msg-work');
+    if (!panel) {
+      panel = document.createElement('details');
+      panel.className = 'msg-work';
+      panel.open = true;
+      panel.innerHTML = '<summary>Working</summary><ol class="msg-steps"></ol><div class="msg-thinking hidden"></div>';
+      card.insertBefore(panel, card.querySelector('.msg-body'));
+    }
+    return panel;
+  }
+
+  function closeWorkPanel(ev) {
+    const card = document.getElementById(`turn-${ev.round}-${ev.member}`);
+    const panel = card && card.querySelector('.msg-work');
+    if (!panel) return;
+    const n = panel.querySelectorAll('.msg-steps li').length;
+    panel.querySelector('summary').textContent = n ? `What it did (${n} step${n === 1 ? '' : 's'})` : 'Its thinking';
+    panel.open = false;
+  }
+
   function handleCouncilEvent(ev) {
     if (ev.type === 'council_started') {
       seatInfo.clear();
@@ -210,9 +240,20 @@
       appendMsgCard({ id: `turn-${ev.round}-${ev.member}`, title: ev.member, meta: seatMeta(ev, 'thinking...'), body: '' });
     } else if (ev.type === 'text') {
       appendMsgCard({ id: `turn-${ev.round}-${ev.member}`, title: ev.member, meta: seatMeta({ ...seatInfo.get(ev.member), ...ev }, 'streaming'), body: ev.text });
+    } else if (ev.type === 'activity') {
+      const li = document.createElement('li');
+      li.textContent = ev.step;
+      workPanel(ev).querySelector('.msg-steps').appendChild(li);
+      $('council-transcript').scrollTop = $('council-transcript').scrollHeight;
+    } else if (ev.type === 'thinking') {
+      const box = workPanel(ev).querySelector('.msg-thinking');
+      box.textContent = ev.text;
+      box.classList.remove('hidden');
+      box.scrollTop = box.scrollHeight;
     } else if (ev.type === 'report_updated') {
       if (ev.board) renderReport(ev.board);
     } else if (ev.type === 'turn_done') {
+      closeWorkPanel(ev);
       appendMsgCard({
         id: `turn-${ev.round}-${ev.member}`,
         title: ev.member,
@@ -238,6 +279,7 @@
         }
       }
     } else if (ev.type === 'turn_error') {
+      closeWorkPanel(ev);
       appendMsgCard({
         id: `turn-${ev.round}-${ev.member}`,
         title: `${ev.member} failed (${ev.kind})`,

@@ -5,16 +5,47 @@
 
 const path = require('path');
 const { home } = require('./resolve');
+const { describeTool } = require('./common');
 
+// With --include-partial-messages, Claude Code also sends each reply as it is
+// written (stream_event text and thinking deltas), so a seat's card fills in
+// live. The finished `assistant` message still settles the text, and its
+// tool calls are reported as steps ("WebSearch: ...").
 function parser() {
   let last = '';
+  let current = '';
+  let thinking = '';
+  const seenTools = new Set();
   return {
     feed(ev) {
       const out = {};
       if (ev.session_id) out.session = ev.session_id;
-      if (ev.type === 'assistant' && Array.isArray(ev.message?.content)) {
-        const text = ev.message.content.filter(b => b.type === 'text' && b.text).map(b => b.text).join('');
-        if (text.trim()) { last = text; out.text = text; }
+      if (ev.type === 'stream_event') {
+        const e = ev.event || {};
+        if (e.type === 'message_start') current = '';
+        else if (e.type === 'content_block_start' && e.content_block?.type === 'thinking') thinking = '';
+        else if (e.type === 'content_block_delta') {
+          const d = e.delta || {};
+          if (d.type === 'text_delta' && d.text) {
+            current += d.text;
+            if (current.trim()) out.text = current;
+          } else if (d.type === 'thinking_delta' && d.thinking) {
+            thinking += d.thinking;
+            out.thinking = thinking;
+          }
+        }
+      } else if (ev.type === 'assistant' && Array.isArray(ev.message?.content)) {
+        const blocks = ev.message.content;
+        const text = blocks.filter(b => b.type === 'text' && b.text).map(b => b.text).join('');
+        if (text.trim()) { last = text; current = text; out.text = text; }
+        const steps = [];
+        for (const b of blocks) {
+          if ((b.type === 'tool_use' || b.type === 'server_tool_use') && !seenTools.has(b.id || steps.length)) {
+            if (b.id) seenTools.add(b.id);
+            steps.push(describeTool(b.name, b.input));
+          }
+        }
+        if (steps.length) out.activity = steps;
       } else if (ev.type === 'result') {
         const error = !!ev.is_error || (ev.subtype && ev.subtype !== 'success');
         let text = typeof ev.result === 'string' && ev.result ? ev.result : (error ? '' : last);
@@ -65,7 +96,7 @@ module.exports = {
       : mode === 'review'
         ? 'Read,Glob,Grep'
         : readFolder ? `Read,Glob,Grep,${WEB_TOOLS}` : WEB_TOOLS;
-    const a = ['-p', '--output-format', 'stream-json', '--verbose', '--tools', tools, '--strict-mcp-config'];
+    const a = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--tools', tools, '--strict-mcp-config'];
     if (readFolder) a.push('--restricted', '--add-dir', folder);
     if (mode === 'build') a.push('--permission-mode', 'acceptEdits');
     // A headless run can't ask permission, so the web tools are pre-approved.

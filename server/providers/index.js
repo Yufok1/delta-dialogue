@@ -39,7 +39,39 @@ function stderrText(stderr) {
   return stripAnsi(stderr).split(/\r?\n/).map(l => l.trimEnd()).filter(l => l.trim()).join('\n');
 }
 
-async function runTurn({ provider, model, effort = '', persona, prompt, session, cwd = DEFAULT_CWD, folder = '', mode = 'talk', mcpConfigPath, mcpConfig, extraEnv, timeoutMs = DEFAULT_TIMEOUT, signal, onText, onNote, resolveOverride }) {
+// Live text and thinking arrive as the whole text so far, often many times a
+// second. Passing on at most one copy per LIVE_MS (always the newest, and the
+// first at once) keeps the page live without resending the same growing text
+// for every word. Nothing is lost: the last copy is always sent before the
+// turn ends, and the finished reply comes separately.
+const LIVE_MS = 200;
+function latestOnly(fn, ms = LIVE_MS) {
+  let value, waiting = false, timer = null, sentAt = 0;
+  const send = () => {
+    timer = null;
+    if (!waiting) return;
+    waiting = false;
+    sentAt = Date.now();
+    fn(value);
+  };
+  return {
+    push(v) {
+      if (!fn) return;
+      value = v;
+      waiting = true;
+      const wait = ms - (Date.now() - sentAt);
+      if (wait <= 0) { if (timer) clearTimeout(timer); send(); }
+      else if (!timer) timer = setTimeout(send, wait);
+    },
+    flush() { if (timer) clearTimeout(timer); send(); },
+  };
+}
+
+// onText(text): the reply so far. onThinking(text): the model's visible
+// reasoning so far, where the CLI shows it. onActivity(step): each step it
+// takes (a web search, a page, a file), once, as it happens. onNote(note):
+// warnings from the CLI.
+async function runTurn({ provider, model, effort = '', persona, prompt, session, cwd = DEFAULT_CWD, folder = '', mode = 'talk', mcpConfigPath, mcpConfig, extraEnv, timeoutMs = DEFAULT_TIMEOUT, signal, onText, onNote, onThinking, onActivity, resolveOverride }) {
   const s = spec(provider);
   const started = Date.now();
   const reply = (kind, text, extra = {}) => ({ ok: kind === 'ok', kind, text, session: session || '', ms: Date.now() - started, ...extra });
@@ -63,7 +95,9 @@ async function runTurn({ provider, model, effort = '', persona, prompt, session,
   try { args = s.args(ctx); } catch (e) { return reply('blocked', e.message); }
   const input = s.input(ctx);
   const parser = s.parser();
-  let text = '', done = null, sessionId = session || '';
+  let text = '', thinking = '', done = null, sessionId = session || '';
+  const liveText = latestOnly(onText);
+  const liveThinking = latestOnly(onThinking);
 
   const run = await runJsonLines({
     file: cmd.file, args: [...cmd.args, ...args], cwd, env, stdin: input.stdin, timeoutMs, signal,
@@ -71,11 +105,15 @@ async function runTurn({ provider, model, effort = '', persona, prompt, session,
       const out = parser.feed(ev) || {};
       if (out.session) sessionId = out.session;
       if (out.note) onNote?.(out.note);
-      if (out.text !== undefined && out.text !== text) { text = out.text; onText?.(text); }
+      if (out.thinking !== undefined && out.thinking !== thinking) { thinking = out.thinking; liveThinking.push(thinking); }
+      if (Array.isArray(out.activity)) for (const step of out.activity) onActivity?.(step);
+      if (out.text !== undefined && out.text !== text) { text = out.text; liveText.push(text); }
       if (out.done && !done) { done = out.done; return true; }
       return false;
     },
   });
+  liveThinking.flush();
+  liveText.flush();
 
   const result = (kind, body) => ({ ...reply(kind, body), session: sessionId });
   if (run.launchError && /ENAMETOOLONG/.test(run.launchError)) {
@@ -233,4 +271,4 @@ function openSignIn(id) {
   return { ok: true, message: `${s.name} sign-in opened in a new window. Finish there, then test the connection.` };
 }
 
-module.exports = { PROVIDERS, runTurn, status, openSignIn, listModels, DEFAULT_TIMEOUT };
+module.exports = { PROVIDERS, runTurn, status, openSignIn, listModels, DEFAULT_TIMEOUT, latestOnly, LIVE_MS };

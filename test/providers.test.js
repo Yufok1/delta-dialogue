@@ -221,6 +221,127 @@ test('kilo model list: live from the CLI, refresh reloads Kilo\'s cache, a faile
   }
 });
 
+// Every live field a parser reports, in order, for the live-feed tests.
+function playLive(id, events) {
+  const p = PROVIDERS[id].parser();
+  const seen = [];
+  for (const ev of events) {
+    const out = p.feed(ev) || {};
+    if (out.thinking !== undefined) seen.push(['thinking', out.thinking]);
+    for (const step of out.activity || []) seen.push(['step', step]);
+    if (out.text !== undefined) seen.push(['text', out.text]);
+    if (out.done) seen.push(['done', out.done.text]);
+  }
+  return seen;
+}
+
+test('claude live: partial text and thinking stream in, tool calls become steps once', () => {
+  assert.ok(PROVIDERS.claude.args({}).includes('--include-partial-messages'));
+  const delta = d => ({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: d } });
+  const tool = { type: 'tool_use', id: 't1', name: 'WebSearch', input: { query: 'glyph cluster benchmarks' } };
+  const seen = playLive('claude', [
+    { type: 'stream_event', event: { type: 'message_start' } },
+    { type: 'stream_event', event: { type: 'content_block_start', content_block: { type: 'thinking' } } },
+    delta({ type: 'thinking_delta', thinking: 'Need ' }),
+    delta({ type: 'thinking_delta', thinking: 'numbers.' }),
+    { type: 'assistant', message: { content: [tool] } },
+    { type: 'assistant', message: { content: [tool] } },
+    { type: 'stream_event', event: { type: 'message_start' } },
+    delta({ type: 'text_delta', text: 'It ' }),
+    delta({ type: 'text_delta', text: 'scores well.' }),
+    { type: 'assistant', message: { content: [{ type: 'text', text: 'It scores well.' }] } },
+    { type: 'result', subtype: 'success', result: 'It scores well.' },
+  ]);
+  assert.deepStrictEqual(seen, [
+    ['thinking', 'Need '],
+    ['thinking', 'Need numbers.'],
+    ['step', 'WebSearch: glyph cluster benchmarks'],
+    ['text', 'It '],
+    ['text', 'It scores well.'],
+    ['text', 'It scores well.'],
+    ['done', 'It scores well.'],
+  ]);
+});
+
+test('codex live: reasoning shows as thinking, finished items as steps, reply unchanged', () => {
+  const seen = playLive('codex', [
+    { type: 'item.completed', item: { id: 'r1', type: 'reasoning', text: 'Look it up first.' } },
+    { type: 'item.completed', item: { id: 'w1', type: 'web_search', query: 'node sqlite fts5' } },
+    { type: 'item.completed', item: { id: 'w1', type: 'web_search', query: 'node sqlite fts5' } },
+    { type: 'item.completed', item: { id: 'm1', type: 'agent_message', text: 'Use FTS5.' } },
+    { type: 'turn.completed' },
+  ]);
+  assert.deepStrictEqual(seen, [
+    ['thinking', 'Look it up first.'],
+    ['step', 'web search: node sqlite fts5'],
+    ['text', 'Use FTS5.'],
+    ['done', 'Use FTS5.'],
+  ]);
+});
+
+test('kilo live: reasoning shows as thinking (never as the reply), tool calls as steps', () => {
+  const seen = playLive('kilo', [
+    { type: 'step_start', part: {} },
+    { type: 'reasoning', part: { type: 'reasoning', text: 'Check the docs.' } },
+    { type: 'tool_use', part: { type: 'tool', callID: 'c1', tool: 'webfetch', state: { status: 'completed', input: { url: 'https://example.com/docs' } } } },
+    { type: 'tool_use', part: { type: 'tool', callID: 'c2', tool: 'websearch', state: { status: 'error', title: 'kilo cli models' } } },
+    { type: 'step_finish', part: { reason: 'tool-calls' } },
+    { type: 'step_start', part: {} },
+    { type: 'text', part: { id: 'p1', messageID: 'm2', text: 'Done reading.' } },
+    { type: 'step_finish', part: { reason: 'stop' } },
+  ]);
+  assert.deepStrictEqual(seen, [
+    ['thinking', 'Check the docs.'],
+    ['step', 'webfetch: https://example.com/docs'],
+    ['step', 'websearch: kilo cli models (failed)'],
+    ['text', 'Done reading.'],
+    ['done', 'Done reading.'],
+  ]);
+});
+
+test('live text is passed on at most once per interval, newest copy, and the last copy always', async () => {
+  const { latestOnly } = require('../server/providers');
+  const got = [];
+  const live = latestOnly(v => got.push(v), 50);
+  live.push('a');
+  live.push('ab');
+  live.push('abc');
+  assert.deepStrictEqual(got, ['a']);
+  await new Promise(r => setTimeout(r, 80));
+  assert.deepStrictEqual(got, ['a', 'abc']);
+  live.push('abcd');
+  live.push('abcde');
+  live.flush();
+  live.flush();
+  // 'abcd' was replaced before its turn came; a second flush sends nothing.
+  assert.deepStrictEqual(got, ['a', 'abc', 'abcde']);
+});
+
+test('runTurn passes on steps and thinking as they happen, and the final text before it returns', { skip: process.platform === 'win32' }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-live-'));
+  const script = path.join(dir, 'fake-claude.js');
+  const lines = [
+    { type: 'system', session_id: 's1' },
+    { type: 'stream_event', event: { type: 'message_start' } },
+    { type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'thinking_delta', thinking: 'hmm' } } },
+    { type: 'assistant', message: { content: [{ type: 'tool_use', id: 't1', name: 'WebFetch', input: { url: 'https://example.com' } }] } },
+    ...'one two three four five'.split(' ').map(w => ({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: `${w} ` } } })),
+    { type: 'result', subtype: 'success', result: 'one two three four five' },
+  ];
+  fs.writeFileSync(script, `for (const l of ${JSON.stringify(lines)}) console.log(JSON.stringify(l));`);
+  const texts = [], steps = [], thinking = [];
+  const res = await runTurn({
+    provider: 'claude', prompt: 'hi', cwd: dir, resolveOverride: script,
+    onText: t => texts.push(t), onActivity: s => steps.push(s), onThinking: t => thinking.push(t),
+  });
+  assert.strictEqual(res.ok, true, res.text);
+  assert.deepStrictEqual(steps, ['WebFetch: https://example.com']);
+  assert.deepStrictEqual(thinking, ['hmm']);
+  assert.ok(texts.length >= 1 && texts.length <= 5, `texts sent: ${texts.length}`);
+  assert.strictEqual(texts[texts.length - 1], 'one two three four five ');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test('claude args: web tools only, no MCP, persona and resume passed through', () => {
   const a = PROVIDERS.claude.args({ model: 'sonnet', session: 's1', persona: 'Be brief.' });
   assert.deepStrictEqual(a.slice(a.indexOf('--tools'), a.indexOf('--tools') + 2), ['--tools', 'WebSearch,WebFetch']);

@@ -109,6 +109,8 @@ async function runCouncil({
             signal,
             onText: text => emit('text', { round, member: member.id, text }),
             onNote: note => emit('note', { round, member: member.id, note }),
+            onThinking: text => emit('thinking', { round, member: member.id, text }),
+            onActivity: step => emit('activity', { round, member: member.id, step }),
           });
         } catch (err) {
           res = { ok: false, kind: 'error', text: err?.message || String(err), session: seat.session, ms: Date.now() - started };

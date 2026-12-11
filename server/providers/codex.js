@@ -4,7 +4,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { contextBlock } = require('./common');
+const { contextBlock, describeTool } = require('./common');
 const { home } = require('./resolve');
 
 // Codex has no list command, but keeps the list it shows in its own picker in
@@ -50,9 +50,23 @@ async function prepare({ cmd, env, captureOutput, signal }) {
   return { ctx: { mcpServers: list.map(s => String((s && s.name) || '')).filter(Boolean) } };
 }
 
+// A finished Codex item other than its reply, as one line for the live feed.
+function codexStep(item) {
+  switch (item.type) {
+    case 'web_search': return describeTool('web search', item.query);
+    case 'command_execution': return describeTool('command', `${item.command}${item.status === 'failed' ? ' (failed)' : ''}`);
+    case 'mcp_tool_call': return describeTool(`${item.server || 'mcp'}.${item.tool || 'tool'}`, item.arguments);
+    case 'file_change': return describeTool('edit', (item.changes || []).map(c => `${c.kind || 'change'} ${c.path}`).join(', '));
+    case 'todo_list': return describeTool('plan', (item.items || []).map(t => `${t.completed ? '[x]' : '[ ]'} ${t.text}`).join('; '));
+    case 'error': return describeTool('error', item.message);
+    default: return describeTool(item.type, '');
+  }
+}
+
 function parser() {
   let last = '';
   let lastError = '';
+  const seen = new Set();
   return {
     feed(ev) {
       const out = {};
@@ -61,6 +75,13 @@ function parser() {
       else if (ev.type === 'item.completed' && item?.type === 'agent_message') {
         last = String(item.text || '');
         if (last.trim()) out.text = last;
+      } else if (ev.type === 'item.completed' && item?.type === 'reasoning') {
+        if (String(item.text || '').trim()) out.thinking = String(item.text);
+      } else if (ev.type === 'item.completed' && item && item.type && !seen.has(item.id || '')) {
+        // Other finished items are steps: web searches, commands, tool calls, edits.
+        if (item.id) seen.add(item.id);
+        const step = codexStep(item);
+        if (step) out.activity = [step];
       } else if (ev.type === 'turn.completed') {
         out.done = { text: last, error: false };
       } else if (ev.type === 'turn.failed') {

@@ -22,4 +22,18 @@ const isValidEffort = v => EFFORT_RE.test(String(v || ''));
 
 const stripAnsi = s => String(s || '').replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
 
-module.exports = { contextBlock, isBlockedModel, isValidEffort, AUTH_RE, stripAnsi };
+// One line for a live "what it is doing" feed: the tool's name and the part of
+// its input that says what it is looking at (a search, a page, a file). Nothing
+// is cut; anything else is shown as JSON.
+const TOOL_INPUT_KEYS = ['query', 'url', 'file_path', 'filePath', 'path', 'pattern', 'command', 'description'];
+function describeTool(name, input) {
+  const tool = String(name || 'tool');
+  if (input === undefined || input === null || input === '') return tool;
+  if (typeof input !== 'object') return `${tool}: ${input}`;
+  const key = TOOL_INPUT_KEYS.find(k => typeof input[k] === 'string' && input[k].trim());
+  if (key) return `${tool}: ${input[key]}`;
+  const json = JSON.stringify(input);
+  return json && json !== '{}' ? `${tool}: ${json}` : tool;
+}
+
+module.exports = { contextBlock, isBlockedModel, isValidEffort, AUTH_RE, stripAnsi, describeTool };

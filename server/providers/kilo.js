@@ -8,7 +8,7 @@
 // Parser adapted from wow-ai/bridge/agents.js (MIT). See THIRD_PARTY_NOTICES.md.
 
 const path = require('path');
-const { isBlockedModel, stripAnsi } = require('./common');
+const { isBlockedModel, stripAnsi, describeTool } = require('./common');
 
 const AGENT = 'delta-council';
 // `kilo debug agent` shows a webfetch tool but no websearch tool here, so a
@@ -39,12 +39,28 @@ function parser() {
   let last = '';
   let message = '';
   const texts = new Map();
+  const seenTools = new Set();
   return {
     feed(ev) {
       const out = {};
       const part = ev?.part || {};
       if (ev.sessionID) out.session = ev.sessionID;
-      if (ev.type === 'reasoning' || part.type === 'reasoning') return out;
+      // Reasoning is shown live as the seat's thinking, never as its reply.
+      if (ev.type === 'reasoning' || part.type === 'reasoning') {
+        if (typeof part.text === 'string' && part.text.trim()) out.thinking = part.text;
+        return out;
+      }
+      // A tool call (web search, page fetch, file read...) is a step.
+      if (ev.type === 'tool_use' || part.type === 'tool') {
+        const key = part.callID || part.id || '';
+        const st = part.state || {};
+        if (!key || !seenTools.has(key)) {
+          if (key) seenTools.add(key);
+          const step = describeTool(part.tool, st.title || st.input);
+          out.activity = [st.status === 'error' ? `${step} (failed)` : step];
+        }
+        return out;
+      }
       if (ev.type === 'step_start') { last = ''; message = ''; texts.clear(); }
       if (ev.type === 'text' && typeof part.text === 'string') {
         // A text part carries its whole text so far, not a delta.

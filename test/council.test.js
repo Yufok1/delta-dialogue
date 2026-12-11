@@ -291,3 +291,26 @@ test('council collective report: seats see canvas, patch sections as an aside, a
   assert.strictEqual(snap.sections.length, 2);
   assert.strictEqual(snap.sections[1].heading, 'Totals');
 });
+
+test('council passes each seat\'s live steps and thinking on as events, in order, before its turn ends', async () => {
+  const events = [];
+  await runCouncil({
+    members: [{ id: 'seat-a', provider: 'claude', model: '', persona: '' }],
+    topic: 'Live feed',
+    rounds: 1,
+    onEvent: ev => events.push(ev),
+    runTurn: async ({ onThinking, onActivity, onText }) => {
+      onThinking('Plan the search.');
+      onActivity('WebSearch: live feed');
+      onText('Found it.');
+      return { ok: true, kind: 'ok', text: 'Found it.', session: 's', ms: 1 };
+    },
+  });
+  const live = events.filter(e => ['thinking', 'activity', 'text', 'turn_done'].includes(e.type)).map(e => [e.type, e.member, e.text || e.step]);
+  assert.deepStrictEqual(live, [
+    ['thinking', 'seat-a', 'Plan the search.'],
+    ['activity', 'seat-a', 'WebSearch: live feed'],
+    ['text', 'seat-a', 'Found it.'],
+    ['turn_done', 'seat-a', 'Found it.'],
+  ]);
+});
