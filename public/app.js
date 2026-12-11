@@ -756,7 +756,7 @@
     else if (ev.type === 'agent_text') setLiveFactoryLine(ev.agentId, ev.text);
     else if (ev.type === 'agent_turn_done') { state.liveStreams.delete(ev.agentId); appendFactoryLog(`==> [${ev.role}:${ev.provider}] finished (${(ev.ms / 1000).toFixed(1)}s)`); }
     else if (ev.type === 'agent_note') appendFactoryLog(`[note:${ev.agentId}] ${ev.note}`);
-    else if (ev.type === 'diff_scan') appendFactoryLog(`[diff_scan:${ev.taskId}] ok=${ev.ok} out=${(ev.outOfScope || []).join(',')} gaming=${(ev.gamingFlags || []).join(',')}`);
+    else if (ev.type === 'diff_scan') appendFactoryLog(`[diff_scan:${ev.taskId}] ok=${ev.ok} out=${(ev.outOfScope || []).join(',')} gaming=${(ev.gamingHits || []).map(h => `${h.rule} (${h.file}: ${h.line})`).join('; ') || (ev.gamingFlags || []).join(',')}`);
     else if (ev.type === 'verify_gate') appendFactoryLog(`[gate:${ev.taskId}] ${ev.cmd} -> ${ev.ok ? 'PASS' : 'FAIL'}${ev.ok || !ev.output ? '' : `\n${ev.output}`}`);
     else if (ev.type === 'agent_turn_error') { state.liveStreams.delete(ev.agentId); appendFactoryLog(`!!! [${ev.role}:${ev.provider}${ev.model ? `/${ev.model}` : ''}] ${ev.kind}: ${ev.text}${ev.quota?.reason ? ` (${ev.quota.reason})` : ''}`); }
     else if (ev.type === 'setup') appendFactoryLog(`[setup:${ev.where}] ${ev.cmd} -> ${ev.ok ? 'OK' : 'FAIL'}${ev.kept?.length ? ` · not committed: ${ev.kept.join(', ')}` : ''}${ev.restored?.length ? ` · put back: ${ev.restored.join(', ')}` : ''}${ev.ok || !ev.output ? '' : `\n${ev.output}`}`);

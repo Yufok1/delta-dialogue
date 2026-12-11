@@ -93,6 +93,8 @@ test('worktrees: isolated clone, read-only test lock, anti-gaming scan, rebase m
   assert.strictEqual(badScan.ok, false);
   assert.deepStrictEqual(badScan.outOfScope, ['src/a.js']);
   assert.ok(badScan.gamingFlags.includes('skipped_test'));
+  // Each hit says where it is, so the builder knows what to fix.
+  assert.deepStrictEqual(badScan.gamingHits.find(h => h.rule === 'skipped_test'), { rule: 'skipped_test', file: 'src/b.js', line: 'it.skip("x", () => {});' });
 
   // Fix wt2 to only touch src/b.js cleanly.
   fs.unlinkSync(path.join(wt2.worktreePath, 'src', 'a.js'));

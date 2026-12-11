@@ -737,7 +737,7 @@ async function runFactoryGoal({
           readOnlyGlobs: task.readOnlyGlobs,
           ignore: b.keep,
         });
-        emit('diff_scan', { taskId: task.id, agentId, attempt, ok: scan.ok, files: scan.files, outOfScope: scan.outOfScope, touchedReadOnly: scan.touchedReadOnly, gamingFlags: scan.gamingFlags });
+        emit('diff_scan', { taskId: task.id, agentId, attempt, ok: scan.ok, files: scan.files, outOfScope: scan.outOfScope, touchedReadOnly: scan.touchedReadOnly, gamingFlags: scan.gamingFlags, gamingHits: scan.gamingHits });
 
         if (!scan.files.length) {
           b.lastReason = 'The builder made no changes.';
@@ -753,7 +753,7 @@ async function runFactoryGoal({
             scan.outOfScope.length ? `Out-of-scope edits: ${scan.outOfScope.join(', ')}` : '',
             scan.touchedReadOnly.length ? `Read-only files modified: ${scan.touchedReadOnly.join(', ')}` : '',
             scan.protectedConfigEdits.length ? `Protected files touched: ${scan.protectedConfigEdits.join(', ')}` : '',
-            scan.gamingFlags.length ? `Anti-gaming triggers: ${scan.gamingFlags.join(', ')}` : '',
+            scan.gamingFlags.length ? `Anti-gaming triggers: ${scan.gamingHits.map(h => `${h.rule} in ${h.file}: ${h.line}`).join('; ')}` : '',
           ].filter(Boolean).join('; ');
           if (attemptsLeft(b)) {
             b.feedback = `Policy/scope check failed (attempt ${attempt}): ${b.lastReason}\nRevert disallowed edits and complete the assigned task within its owned files.`;

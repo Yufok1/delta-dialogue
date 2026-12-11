@@ -336,10 +336,18 @@ async function scanDiff({ worktreePath, baseSha, ownedGlobs = [], readOnlyGlobs 
     } catch {}
   }
 
+  // Each added line is checked on its own, so a hit names its file and line.
   const gamingFlags = [];
-  const addedLines = patch.split(/\r?\n/).filter(l => l.startsWith('+') && !l.startsWith('+++')).join('\n');
-  for (const rule of GAMING_RULES) {
-    if (rule.re.test(addedLines)) gamingFlags.push(rule.name);
+  const gamingHits = [];
+  let current = '';
+  for (const l of patch.split(/\r?\n/)) {
+    if (l.startsWith('+++ ')) { current = l.slice(4).replace(/^b\//, ''); continue; }
+    if (!l.startsWith('+')) continue;
+    for (const rule of GAMING_RULES) {
+      if (!rule.re.test(l)) continue;
+      if (!gamingFlags.includes(rule.name)) gamingFlags.push(rule.name);
+      gamingHits.push({ rule: rule.name, file: current, line: l.slice(1).trim() });
+    }
   }
 
   const diffStat = await mustGit(worktreePath, ['diff', '--stat', baseSha], 'diff --stat');
@@ -354,6 +362,7 @@ async function scanDiff({ worktreePath, baseSha, ownedGlobs = [], readOnlyGlobs 
     touchedReadOnly,
     protectedConfigEdits,
     gamingFlags,
+    gamingHits,
     diffStat,
     diff: patch,
   };
