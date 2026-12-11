@@ -173,6 +173,8 @@ function buildPlannerPrompt({ goal, poolHits, verifyCmd }) {
   return [
     'You are the Milestone v0.1 Planner. Emit ONLY valid JSON (no prose outside JSON).',
     'Decompose the coding goal into 1 or at most 2 parallel tasks with STRICTLY DISJOINT ownedGlobs.',
+    'Your working directory is the repository at the exact commit the builders start from. Read its files to find where the change belongs; you cannot change anything.',
+    'Globs are paths relative to the repository root with / separators: * matches within one folder, ** across folders (src/**, test/add.test.js). A folder name on its own means every file in it.',
     'If the goal is ambiguous or impossible without breaking constraints, emit: {"status":"SPEC_CONFLICT","reason":"..."}',
     'Otherwise emit:',
     '{"status":"OK","tasks":[{"id":"t1","title":"...","outcome":"...","ownedGlobs":["src/..."],"readOnlyGlobs":["test/**"],"constraints":[{"id":"C1","text":"..."}],"verifyCmd":"..."}]}',
@@ -506,16 +508,29 @@ async function runFactoryGoal({
 
     // 2. Stage 1: Planner
     emit('stage', { stage: 'planner' });
+    // The planner reads the code it plans for: a read-only turn in its own
+    // checkout of the exact commit the run builds on. (The clone's own
+    // checkout is whatever it was first cloned at, and fetch never moves it.)
+    const planWt = await createTaskWorktree({
+      factoryRepo: clone.factoryRepo,
+      factoryDir: clone.factoryDir,
+      baseSha: clone.baseSha,
+      runId,
+      taskId: 'planner',
+    });
+    owned.push({ worktreePath: planWt.worktreePath, branch: planWt.branch });
     const planAttempt = await invokeWithQuotaFallback({
       role: 'planner',
       agentId: 'planner',
       provider: planner.provider,
       model: planner.model,
       effort: planner.effort,
-      cwd: clone.factoryRepo,
-      mode: 'talk',
+      cwd: planWt.worktreePath,
+      mode: 'review',
       prompt: buildPlannerPrompt({ goal, poolHits, verifyCmd }),
     });
+    owned.splice(owned.findIndex(o => o.branch === planWt.branch), 1);
+    await removeWorktree({ factoryRepo: clone.factoryRepo, worktreePath: planWt.worktreePath, branch: planWt.branch });
     const planRes = planAttempt.res;
     if (aborted()) return await fail('aborted', 'Stopped by the operator.');
     if (!planRes.ok) return await fail('planner_failed', planRes.text);

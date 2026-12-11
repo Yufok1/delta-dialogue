@@ -652,3 +652,36 @@ test('a run with no test command runs no gate, and says so to the builders, the 
   assert.ok(events.some(e => e.type === 'awaiting_approval' && e.noTests));
   await result.cleanup();
 });
+
+test('the planner reads the repo at the commit the run builds on, read-only, in a checkout that is removed after', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-planner-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
+  const sourceRepo = path.join(root, 'source');
+  fs.mkdirSync(sourceRepo);
+  createTestRepo(sourceRepo);
+  const factoryDir = path.join(root, 'factory');
+  const plannerOnly = async ({ prompt }) => (prompt.includes('Milestone v0.1 Planner')
+    ? { ok: true, text: JSON.stringify({ status: 'SPEC_CONFLICT', reason: 'stop here' }) }
+    : assert.fail('only the planner runs'));
+  // First run clones the repo as it is now.
+  await runFactoryGoal({ goal: 'x', sourceRepo, factoryDir, verifyCmd: 'run-tests', runTurn: plannerOnly });
+
+  // The source moves on; the next run must plan against the new commit.
+  fs.writeFileSync(path.join(sourceRepo, 'src', 'sub.js'), 'exports.sub = (a, b) => a - b;\n');
+  spawnSync('git', ['add', '-A'], { cwd: sourceRepo });
+  spawnSync('git', ['commit', '-m', 'add sub'], { cwd: sourceRepo });
+  let seen = null;
+  const result = await runFactoryGoal({
+    goal: 'Fix sub', sourceRepo, factoryDir, verifyCmd: 'run-tests',
+    runTurn: async ({ prompt, cwd, mode }) => {
+      if (!prompt.includes('Milestone v0.1 Planner')) assert.fail('only the planner runs');
+      seen = { cwd, mode, hasNewFile: fs.existsSync(path.join(cwd, 'src', 'sub.js')) };
+      assert.match(prompt, /Your working directory is the repository/);
+      return { ok: true, text: JSON.stringify({ status: 'SPEC_CONFLICT', reason: 'stop here' }) };
+    },
+  });
+  assert.strictEqual(result.status, 'spec_conflict');
+  assert.strictEqual(seen.mode, 'review');
+  assert.strictEqual(seen.hasNewFile, true);
+  assert.ok(!fs.existsSync(seen.cwd), 'the planner checkout is removed');
+});
