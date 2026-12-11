@@ -29,6 +29,7 @@ const {
   squashMergeToSource,
 } = require('./worktrees');
 const path = require('path');
+const { inheritedContext } = require('../providers/workspace');
 
 // A worktree whose setup command failed: the run stops as setup_failed.
 class SetupError extends Error {}
@@ -345,6 +346,9 @@ async function runFactoryGoal({
   goal,
   sourceRepo,
   factoryDir,
+  // Where agents work (worktrees, merge candidate); outside every repo in the
+  // app (see factoryWorkDir). Defaults to the factory dir.
+  workDir,
   privacyTier = 'private',
   verifyCmd = 'npm test',
   setupCmd = '',
@@ -503,7 +507,12 @@ async function runFactoryGoal({
 
   try {
     clone = await ensureFactoryClone({ sourceRepo, factoryDir });
-    emit('clone_ready', { factoryRepo: clone.factoryRepo, baseBranch: clone.baseBranch, baseSha: clone.baseSha });
+    workDir = path.resolve(workDir || clone.factoryDir);
+    emit('clone_ready', { factoryRepo: clone.factoryRepo, baseBranch: clone.baseBranch, baseSha: clone.baseSha, workDir });
+    // Instruction files above the work folder reach every agent as hidden
+    // context (the repo's own AGENTS.md inside a worktree is meant for them).
+    const inherited = inheritedContext(workDir);
+    if (inherited.length) emit('context_warning', { workDir, files: inherited });
     const poolHits = store ? store.searchPool({ query: goal, status: 'verified', limit: 6 }) : [];
 
     // 2. Stage 1: Planner
@@ -514,6 +523,7 @@ async function runFactoryGoal({
     const planWt = await createTaskWorktree({
       factoryRepo: clone.factoryRepo,
       factoryDir: clone.factoryDir,
+      workDir,
       baseSha: clone.baseSha,
       runId,
       taskId: 'planner',
@@ -601,6 +611,7 @@ async function runFactoryGoal({
       const wt = await createTaskWorktree({
         factoryRepo: clone.factoryRepo,
         factoryDir: clone.factoryDir,
+        workDir,
         baseSha: clone.baseSha,
         runId,
         taskId: task.id,
@@ -769,6 +780,7 @@ async function runFactoryGoal({
       candidate = await prepareMergeCandidate({
         factoryRepo: clone.factoryRepo,
         factoryDir: clone.factoryDir,
+        workDir,
         branches: builderResults.map(r => r.branch),
         baseSha: clone.baseSha,
         runId,
@@ -871,6 +883,7 @@ async function runFactoryGoal({
               baseControlWt = await createTaskWorktree({
                 factoryRepo: clone.factoryRepo,
                 factoryDir: clone.factoryDir,
+                workDir,
                 baseSha: clone.baseSha,
                 runId,
                 taskId: 'repro-base',

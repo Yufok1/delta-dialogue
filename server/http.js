@@ -14,6 +14,7 @@ const { COMMAND_DEFS, createDiscourseState, applyCommand, parseCommand, explicit
 const { createReportBoard, DEFAULT_REPORTS_DIR } = require('./report-board');
 const { DEFAULT_FACTORY_ROLES, PRIVACY_TIERS, isForbiddenModel, validateRoute } = require('./factory/router');
 const { createFactoryStore, DEFAULT_FACTORY_DIR } = require('./factory/store');
+const { factoryWorkDir } = require('./providers/workspace');
 const { createPoolMcpServer } = require('./factory/mcp');
 const { runFactoryGoal, createApprovalGate, defaultRunCommand } = require('./factory/pipeline');
 const { branchExists, sweepOrphans } = require('./factory/worktrees');
@@ -237,6 +238,10 @@ function detectSetupCmd(repoDir) {
 
 function createAppServer({
   factoryDir = DEFAULT_FACTORY_DIR,
+  // Where agents work. The app's own data folder sits inside this repo, so by
+  // default the work goes to a folder outside it; a custom factoryDir keeps
+  // its work inside unless a work dir is given too.
+  workDir = path.resolve(factoryDir) === path.resolve(DEFAULT_FACTORY_DIR) ? factoryWorkDir() : factoryDir,
   reportsDir = DEFAULT_REPORTS_DIR,
   councilsDir = DEFAULT_COUNCILS_DIR,
   publicDir = PUBLIC_DIR,
@@ -514,7 +519,7 @@ function createAppServer({
       }
       factoryRuns.set(rec.runId, rec);
     }
-    await sweepOrphans({ factoryDir, keepWorktrees, keepBranches });
+    await sweepOrphans({ factoryDir, workDir, keepWorktrees, keepBranches });
   }
   let server = null;
   let boundPort = 0;
@@ -911,6 +916,7 @@ function createAppServer({
         goal,
         sourceRepo,
         factoryDir,
+        workDir,
         privacyTier,
         verifyCmd,
         setupCmd,

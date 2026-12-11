@@ -685,3 +685,46 @@ test('the planner reads the repo at the commit the run builds on, read-only, in 
   assert.strictEqual(seen.hasNewFile, true);
   assert.ok(!fs.existsSync(seen.cwd), 'the planner checkout is removed');
 });
+
+test('agents work in the work folder, which by default is outside this app, and instruction files above it are flagged', async t => {
+  const { factoryWorkDir } = require('../server/providers/workspace');
+  const repoRoot = path.resolve(__dirname, '..');
+  const key = p => path.resolve(p).toLowerCase();
+  assert.ok(!key(factoryWorkDir({})).startsWith(key(repoRoot)), factoryWorkDir({}));
+  assert.strictEqual(factoryWorkDir({ DELTA_FACTORY_WORK_DIR: '/x/work' }), path.resolve('/x/work'));
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-workdir-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
+  const sourceRepo = path.join(root, 'source');
+  fs.mkdirSync(sourceRepo);
+  createTestRepo(sourceRepo);
+  const factoryDir = path.join(root, 'factory');
+  // A work folder that sits under a project with notes for coding agents.
+  fs.mkdirSync(path.join(root, 'project'));
+  fs.writeFileSync(path.join(root, 'project', 'AGENTS.md'), 'notes');
+  const workDir = path.join(root, 'project', 'work');
+  const cwds = {};
+  const events = [];
+  const result = await runFactoryGoal({
+    goal: 'Fix add', sourceRepo, factoryDir, workDir, verifyCmd: 'run-tests',
+    builders: [{ provider: 'agy' }],
+    onEvent: ev => events.push(ev),
+    runCommand: async () => ({ ok: true, code: 0, output: 'pass' }),
+    runTurn: async ({ prompt, cwd }) => {
+      if (prompt.includes('Milestone v0.1 Planner')) {
+        cwds.planner = cwd;
+        return { ok: true, text: JSON.stringify({ status: 'OK', tasks: [{ id: 't1', title: 'Fix add', outcome: 'a + b', ownedGlobs: ['src/add.js'] }] }) };
+      }
+      if (prompt.includes('blind independent code Reviewer')) { cwds.reviewer = cwd; return { ok: true, text: JSON.stringify({ summary: 'ok', findings: [] }) }; }
+      cwds.builder = cwd;
+      fs.writeFileSync(path.join(cwd, 'src', 'add.js'), 'exports.add = (a, b) => a + b;\n');
+      return { ok: true, text: 'fixed' };
+    },
+  });
+  assert.strictEqual(result.status, 'awaiting_approval', result.reason);
+  for (const role of ['planner', 'builder', 'reviewer']) assert.ok(key(cwds[role]).startsWith(key(workDir)), `${role}: ${cwds[role]}`);
+  assert.ok(!fs.existsSync(path.join(factoryDir, 'worktrees')) || !fs.readdirSync(path.join(factoryDir, 'worktrees')).length);
+  const warn = events.find(e => e.type === 'context_warning');
+  assert.ok(warn && warn.files.some(f => f.endsWith('AGENTS.md')));
+  await result.cleanup();
+});

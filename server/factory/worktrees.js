@@ -278,10 +278,11 @@ async function resolveBase(factoryRepo, baseSha, baseBranch) {
 
 // prepare(worktreePath): runs before the read-only lock (setup may need to
 // write anywhere); its result is returned as `prepared`.
-async function createTaskWorktree({ factoryRepo, factoryDir = path.dirname(factoryRepo), baseSha, baseBranch, runId = 'run', taskId = 'task', readOnlyGlobs = [], prepare }) {
+// workDir: where worktrees go (see factoryWorkDir); by default the factory dir.
+async function createTaskWorktree({ factoryRepo, factoryDir = path.dirname(factoryRepo), workDir = factoryDir, baseSha, baseBranch, runId = 'run', taskId = 'task', readOnlyGlobs = [], prepare }) {
   const slug = `${runId}-${taskId}-${crypto.randomUUID().slice(0, 6)}`.replace(/[^A-Za-z0-9_.-]/g, '-');
   const branch = `factory/${slug}`;
-  const worktreesRoot = path.join(factoryDir, 'worktrees');
+  const worktreesRoot = path.join(workDir, 'worktrees');
   fs.mkdirSync(worktreesRoot, { recursive: true });
   const worktreePath = path.join(worktreesRoot, slug);
   const base = await resolveBase(factoryRepo, baseSha, baseBranch);
@@ -440,6 +441,7 @@ async function commitWorktreeChanges({ worktreePath, message }) {
 async function prepareMergeCandidate({
   factoryRepo,
   factoryDir = path.dirname(factoryRepo),
+  workDir = factoryDir,
   branches = [],
   baseSha,
   baseBranch,
@@ -448,7 +450,7 @@ async function prepareMergeCandidate({
 }) {
   const base = await resolveBase(factoryRepo, baseSha, baseBranch);
   return withRepoLock(`${factoryRepo}#merge-queue`, async () => {
-    const queueRoot = path.join(factoryDir, 'merge-queue');
+    const queueRoot = path.join(workDir, 'merge-queue');
     fs.mkdirSync(queueRoot, { recursive: true });
     const slug = `${runId}-${crypto.randomUUID().slice(0, 6)}`.replace(/[^A-Za-z0-9_.-]/g, '-');
     const throwawayPath = path.join(queueRoot, slug);
@@ -549,7 +551,7 @@ async function branchExists(factoryRepo, branch) {
 // server stopped can never finish. At startup this removes every worktree and
 // factory/* or candidate/* branch that no restored run still needs, plus
 // leftover MCP config files (their tokens are already revoked).
-async function sweepOrphans({ factoryDir, keepWorktrees = [], keepBranches = [] }) {
+async function sweepOrphans({ factoryDir, workDir = factoryDir, keepWorktrees = [], keepBranches = [] }) {
   const key = p => {
     const r = path.resolve(p);
     return process.platform === 'win32' ? r.toLowerCase() : r;
@@ -582,8 +584,9 @@ async function sweepOrphans({ factoryDir, keepWorktrees = [], keepBranches = [] 
   }
 
   // Folders git no longer knows about.
-  for (const sub of ['worktrees', 'merge-queue']) {
-    const dir = path.join(factoryDir, sub);
+  const folders = [...new Set([factoryDir, workDir].map(d => path.resolve(d)))]
+    .flatMap(d => ['worktrees', 'merge-queue'].map(sub => path.join(d, sub)));
+  for (const dir of folders) {
     if (!fs.existsSync(dir)) continue;
     for (const d of fs.readdirSync(dir)) {
       const full = path.join(dir, d);

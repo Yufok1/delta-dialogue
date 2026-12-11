@@ -37,6 +37,15 @@ function inheritedContext(dir) {
   return found;
 }
 
+// Where the coding factory's agents work: the worktrees they edit and the
+// merge candidate the reviewer reads. Outside every project for the same
+// reason as the council's folder: a worktree under this repo's data/ folder
+// would let a CLI load Delta Dialogue's own AGENTS.md as instructions.
+function factoryWorkDir(env = process.env) {
+  if (env.DELTA_FACTORY_WORK_DIR) return path.resolve(env.DELTA_FACTORY_WORK_DIR);
+  return path.join(path.dirname(talkWorkspace({ ...env, DELTA_TALK_WORKSPACE: '' })), 'factory-work');
+}
+
 const TALK_WORKSPACE = talkWorkspace();
 
-module.exports = { TALK_WORKSPACE, talkWorkspace, inheritedContext, INSTRUCTION_FILES };
+module.exports = { TALK_WORKSPACE, talkWorkspace, factoryWorkDir, inheritedContext, INSTRUCTION_FILES };

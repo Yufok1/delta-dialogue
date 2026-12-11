@@ -191,3 +191,17 @@ test('worktrees: a planner scope of "src/" or a bare folder name covers the file
   }
   fs.rmSync(root, { recursive: true, force: true });
 });
+
+test('sweepOrphans clears dead worktrees from the work folder as well as the factory folder', async t => {
+  const { sweepOrphans } = require('../server/factory/worktrees');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-sweep-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const factoryDir = path.join(root, 'factory');
+  const workDir = path.join(root, 'work');
+  const dead = [path.join(factoryDir, 'worktrees', 'run-a-t1'), path.join(workDir, 'worktrees', 'run-b-t1'), path.join(workDir, 'merge-queue', 'run-b')];
+  const kept = path.join(workDir, 'merge-queue', 'run-c');
+  for (const d of [...dead, kept]) fs.mkdirSync(d, { recursive: true });
+  await sweepOrphans({ factoryDir, workDir, keepWorktrees: [kept] });
+  for (const d of dead) assert.ok(!fs.existsSync(d), d);
+  assert.ok(fs.existsSync(kept));
+});

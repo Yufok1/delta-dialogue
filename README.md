@@ -84,7 +84,10 @@ npm test                          # offline + local git unit/integration tests
   with a foreign `Host` header (DNS rebinding), are refused, and anything that
   changes state must be sent as JSON.
 - Coding Factory: agents work in the factory's own clone of your repo under
-  `data/factory/repos/`. Your repo changes only when you click Approve, and
+  `data/factory/repos/`, in worktrees kept outside this app (in
+  `%LOCALAPPDATA%\DeltaDialogue\factory-work`, or
+  `~/.local/state/DeltaDialogue/factory-work`; set `DELTA_FACTORY_WORK_DIR`
+  to move it), so Delta Dialogue's own AGENTS.md never reaches them. Your repo changes only when you click Approve, and
   only if it is still on the branch and commit the run started from.
   Otherwise the merge is refused and nothing is touched.
 - Factory builders, the test command and the reviewer's repro commands run on
