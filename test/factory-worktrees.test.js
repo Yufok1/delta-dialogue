@@ -8,6 +8,7 @@ const { spawnSync } = require('child_process');
 const {
   matchGlob,
   checkScopeDisjoint,
+  normalizeScopeGlobs,
   ensureFactoryClone,
   createTaskWorktree,
   removeWorktree,
@@ -170,5 +171,23 @@ test('worktrees: a read-only lock keeps executable files executable and leaves s
   const scan = await scanDiff({ worktreePath: wt.worktreePath, baseSha, ownedGlobs: ['src/**'], readOnlyGlobs: ['test/**'] });
   assert.deepStrictEqual(scan.files, []);
   await removeWorktree({ factoryRepo, worktreePath: wt.worktreePath, branch: wt.branch });
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('worktrees: a planner scope of "src/" or a bare folder name covers the files in it', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-wt-scope-'));
+  const sourceRepo = path.join(root, 'source');
+  fs.mkdirSync(sourceRepo);
+  initRepo(sourceRepo);
+  const { factoryRepo, baseSha } = await ensureFactoryClone({ sourceRepo, factoryDir: path.join(root, 'factory') });
+
+  const norm = await normalizeScopeGlobs(['src/', 'test', 'src/a.js', 'lib/*.js', 'docs\\'], { repoDir: factoryRepo, baseSha });
+  assert.deepStrictEqual(norm, { ok: true, globs: ['src/**', 'test/**', 'src/a.js', 'lib/*.js', 'docs/**'] });
+  assert.strictEqual(matchGlob('src/deep/x.js', norm.globs[0]), true);
+  // A file that does not exist yet stays a file name (a builder may create it).
+  assert.deepStrictEqual((await normalizeScopeGlobs(['src/new.js'], { repoDir: factoryRepo, baseSha })).globs, ['src/new.js']);
+  for (const bad of ['../other/x.js', '/etc/passwd', 'C:/Windows/x']) {
+    assert.strictEqual((await normalizeScopeGlobs([bad], { repoDir: factoryRepo, baseSha })).ok, false, bad);
+  }
   fs.rmSync(root, { recursive: true, force: true });
 });

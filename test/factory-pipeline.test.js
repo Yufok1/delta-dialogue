@@ -468,3 +468,43 @@ test('combined retries stop when the builders\' attempts run out', async () => {
   assert.strictEqual(r.events.filter(e => e.type === 'combined_retry').length, 2);
   await r.done();
 });
+
+test('planner scopes: a folder means the files in it, and two tasks each need a scope', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-scope-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
+  const sourceRepo = path.join(root, 'source');
+  fs.mkdirSync(sourceRepo);
+  createTestRepo(sourceRepo);
+  const factoryDir = path.join(root, 'factory');
+  const planWith = tasks => async ({ prompt, cwd }) => {
+    if (prompt.includes('Milestone v0.1 Planner')) return { ok: true, text: JSON.stringify({ status: 'OK', tasks }) };
+    if (prompt.includes('blind independent code Reviewer')) return { ok: true, text: '{"summary":"ok","findings":[]}' };
+    fs.writeFileSync(path.join(cwd, 'src', 'add.js'), 'exports.add = (a, b) => a + b;\n');
+    return { ok: true, text: 'fixed' };
+  };
+
+  const folder = await runFactoryGoal({
+    goal: 'Fix add', sourceRepo, factoryDir, verifyCmd: 'node -e "process.exit(0)"',
+    builders: [{ provider: 'agy' }],
+    runTurn: planWith([{ id: 't1', title: 'Fix add', outcome: 'a + b', ownedGlobs: ['src'] }]),
+  });
+  assert.strictEqual(folder.status, 'awaiting_approval', folder.reason);
+  assert.deepStrictEqual(folder.tasks[0].ownedGlobs, ['src/**']);
+  await folder.cleanup();
+
+  const unscoped = await runFactoryGoal({
+    goal: 'Fix both', sourceRepo, factoryDir, verifyCmd: 'node -e "process.exit(0)"',
+    runTurn: planWith([
+      { id: 't1', title: 'Fix add', outcome: 'a + b', ownedGlobs: ['src/add.js'] },
+      { id: 't2', title: 'Fix mul', outcome: 'a * b' },
+    ]),
+  });
+  assert.strictEqual(unscoped.status, 'planner_invalid');
+  assert.match(unscoped.reason, /t2 has no owned files/);
+
+  const escaping = await runFactoryGoal({
+    goal: 'Fix add', sourceRepo, factoryDir, verifyCmd: 'node -e "process.exit(0)"',
+    runTurn: planWith([{ id: 't1', title: 'x', outcome: 'x', ownedGlobs: ['../elsewhere/**'] }]),
+  });
+  assert.strictEqual(escaping.status, 'planner_invalid');
+});

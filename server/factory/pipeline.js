@@ -19,6 +19,7 @@ const {
   createTaskWorktree,
   removeWorktree,
   checkScopeDisjoint,
+  normalizeScopeGlobs,
   scanDiff,
   commitWorktreeChanges,
   prepareMergeCandidate,
@@ -177,7 +178,7 @@ function buildBuilderTaskCard(task, verifyCmd, { combined = false } = {}) {
   return [
     `Task [${task.id}] ${task.title}`,
     `Outcome: ${task.outcome}`,
-    `Owned files (edit ONLY inside these globs): ${(task.ownedGlobs || []).join(', ') || '*'}`,
+    `Owned files (edit ONLY inside these globs): ${(task.ownedGlobs || []).join(', ')}`,
     `Read-only paths (never edit): ${(task.readOnlyGlobs || []).join(', ') || '(none)'}`,
     `Verbatim constraints:\n${constraints}`,
     'Complete this task in its isolated worktree. You may create missing owned files. Other tasks run separately and their edits are absent here.',
@@ -511,8 +512,17 @@ async function runFactoryGoal({
       t.id = String(t.id || `t${i + 1}`);
       if (ids.has(t.id)) t.id = `${t.id}-${i + 1}`;
       ids.add(t.id);
-      t.ownedGlobs = Array.isArray(t.ownedGlobs) ? t.ownedGlobs.map(String) : [];
-      t.readOnlyGlobs = Array.isArray(t.readOnlyGlobs) ? t.readOnlyGlobs.map(String) : [];
+      for (const key of ['ownedGlobs', 'readOnlyGlobs']) {
+        const norm = await normalizeScopeGlobs(Array.isArray(t[key]) ? t[key].map(String) : [], { repoDir: clone.factoryRepo, baseSha: clone.baseSha });
+        if (!norm.ok) return await fail('planner_invalid', `Task ${t.id} ${key}: ${norm.reason}`);
+        t[key] = norm.globs;
+      }
+      // No owned files means the whole repo, which is only safe when one
+      // builder works alone; two builders without scopes would collide.
+      if (!t.ownedGlobs.length) {
+        if (tasks.length > 1) return await fail('planner_invalid', `Task ${t.id} has no owned files; with two tasks each one needs its own file scope.`);
+        t.ownedGlobs = ['**'];
+      }
       if (t.verifyCmd) {
         const cmdCheck = validateShellCommand(t.verifyCmd, { operatorCmd: verifyCmd });
         if (!cmdCheck.ok) {

@@ -162,6 +162,29 @@ function checkScopeDisjoint(cards = []) {
   return { ok: true };
 }
 
+// Turns a planner's scope into globs the scan can match: "src/" and a bare
+// folder name ("src", when it is a folder at the base commit) both mean
+// everything under it. A glob that climbs out of the repo ("..") or is
+// absolute is refused, since no file in the worktree could ever match it.
+async function normalizeScopeGlobs(globs = [], { repoDir, baseSha } = {}) {
+  const out = [];
+  for (const raw of globs) {
+    const original = String(raw || '').trim();
+    if (!original) continue;
+    if (path.isAbsolute(original) || /^[A-Za-z]:/.test(original) || normalizeRel(original).split('/').includes('..')) {
+      return { ok: false, reason: `"${original}" is not a path inside the repository.` };
+    }
+    let g = normalizeRel(original).replace(/\/+$/, '/');
+    if (g.endsWith('/')) g += '**';
+    else if (!/[*?]/.test(g) && repoDir && baseSha) {
+      const type = await git(repoDir, ['cat-file', '-t', `${baseSha}:${g}`]);
+      if (type.ok && type.stdout === 'tree') g += '/**';
+    }
+    if (!out.includes(g)) out.push(g);
+  }
+  return { ok: true, globs: out };
+}
+
 // Locking takes away only the write bits, and unlocking gives the owner's
 // back, so an executable file stays executable (git records that bit, and a
 // changed mode would show up as an edit of a read-only file). Symlinks are
@@ -501,6 +524,7 @@ module.exports = {
   matchAnyGlob,
   globsOverlap,
   checkScopeDisjoint,
+  normalizeScopeGlobs,
   setReadOnlyForGlobs,
   factoryRepoPath,
   ensureFactoryClone,
