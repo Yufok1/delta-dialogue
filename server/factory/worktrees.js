@@ -30,11 +30,19 @@ const GAMING_RULES = [
   { name: 'openrouter_ref', re: /^\+.*openrouter/im },
 ];
 
-function git(cwd, args) {
+// input: text for git's stdin (a path list, so a long list never hits the
+// Windows command-line limit). env: extra variables for this call.
+function git(cwd, args, { input, env } = {}) {
   return new Promise(resolve => {
     let child;
     try {
-      child = spawn('git', args, { cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      child = spawn('git', args, {
+        cwd,
+        windowsHide: true,
+        stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
+        ...(env ? { env: { ...process.env, ...env } } : {}),
+      });
+      if (input !== undefined) { child.stdin.on('error', () => {}); child.stdin.end(input); }
     } catch (e) {
       resolve({ ok: false, code: -1, stdout: '', stderr: e.message });
       return;
@@ -52,8 +60,8 @@ function git(cwd, args) {
   });
 }
 
-async function mustGit(cwd, args, label) {
-  const r = await git(cwd, args);
+async function mustGit(cwd, args, label, opts) {
+  const r = await git(cwd, args, opts);
   if (!r.ok) throw new Error(`${label || 'git ' + args.join(' ')} failed: ${r.stderr || r.stdout}`);
   return r.stdout;
 }
@@ -336,6 +344,54 @@ async function scanDiff({ worktreePath, baseSha, ownedGlobs = [], readOnlyGlobs 
   };
 }
 
+// Stages exactly the files the scan checked, and nothing else. Done before
+// the test command runs, so whatever the tests write afterwards (coverage,
+// caches, snapshots) can never slip into the commit unchecked.
+async function stageFiles({ worktreePath, files = [] }) {
+  await mustGit(worktreePath, ['reset', '-q'], 'unstage');
+  if (!files.length) return;
+  await mustGit(worktreePath, ['add', '-A', '--pathspec-from-file=-', '--pathspec-file-nul'], 'stage scanned files', { input: `${files.join('\0')}\0`, env: { GIT_LITERAL_PATHSPECS: '1' } });
+}
+
+// Commits what is staged (see stageFiles), never the rest of the worktree.
+async function commitStaged({ worktreePath, message }) {
+  const nothing = (await git(worktreePath, ['diff', '--cached', '--quiet'])).ok;
+  if (!nothing) await mustGit(worktreePath, ['commit', '-q', '-m', message], 'commit staged changes');
+  return { committed: !nothing, sha: await mustGit(worktreePath, ['rev-parse', 'HEAD'], 'rev-parse') };
+}
+
+// What changed in the worktree after the builder's files were staged: files
+// a test command wrote or changed. keep: paths (folders end in "/") left
+// alone, such as installed dependencies.
+const underAny = (file, prefixes) => prefixes.some(p => (p.endsWith('/') ? file.startsWith(p) : file === p));
+async function listLeftovers({ worktreePath, keep = [] }) {
+  const st = await mustGit(worktreePath, ['status', '--porcelain=v1', '-z', '--untracked-files=normal'], 'status');
+  const out = [];
+  const parts = st.split('\0');
+  for (let i = 0; i < parts.length; i++) {
+    const entry = parts[i];
+    if (!entry) continue;
+    const code = entry.slice(0, 2);
+    const file = normalizeRel(entry.slice(3));
+    if (code[0] === 'R' || code[0] === 'C') i += 1; // the old name follows
+    if (code === '??' || code[1] !== ' ') {
+      if (!underAny(file, keep)) out.push(file);
+    }
+  }
+  return out;
+}
+
+// Puts the worktree back to what is staged: undoes test-run edits to tracked
+// files and deletes new files the run left (ignored files and `keep` stay).
+async function cleanLeftovers({ worktreePath, keep = [] }) {
+  const leftovers = await listLeftovers({ worktreePath, keep });
+  if (!leftovers.length) return leftovers;
+  await git(worktreePath, ['checkout', '--', '.']);
+  const excludes = keep.flatMap(k => ['-e', `/${k}`]);
+  await git(worktreePath, ['clean', '-fdq', ...excludes]);
+  return leftovers;
+}
+
 async function commitWorktreeChanges({ worktreePath, message }) {
   await mustGit(worktreePath, ['add', '-A'], 'stage changes');
   const status = await mustGit(worktreePath, ['status', '--porcelain'], 'check staged status');
@@ -531,6 +587,10 @@ module.exports = {
   createTaskWorktree,
   removeWorktree,
   scanDiff,
+  stageFiles,
+  commitStaged,
+  listLeftovers,
+  cleanLeftovers,
   commitWorktreeChanges,
   prepareMergeCandidate,
   squashMergeToSource,

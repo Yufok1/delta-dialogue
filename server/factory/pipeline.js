@@ -21,7 +21,9 @@ const {
   checkScopeDisjoint,
   normalizeScopeGlobs,
   scanDiff,
-  commitWorktreeChanges,
+  stageFiles,
+  commitStaged,
+  cleanLeftovers,
   prepareMergeCandidate,
   squashMergeToSource,
 } = require('./worktrees');
@@ -654,17 +656,23 @@ async function runFactoryGoal({
           return { ...base, ok: false, status: 'gate_failed', reason: b.lastReason };
         }
 
+        // Exactly the scanned files are staged and committed; anything the
+        // test command writes afterwards is shown and then removed.
+        await stageFiles({ worktreePath: wt.worktreePath, files: scan.files });
+        const message = `factory(${task.id}): ${task.title || task.id}`;
         if (!cmd) {
           // Checked on the combined result by the merge gate.
-          const committed = await commitWorktreeChanges({ worktreePath: wt.worktreePath, message: `factory(${task.id}): ${task.title || task.id}` });
+          const committed = await commitStaged({ worktreePath: wt.worktreePath, message });
           emit('verify_combined', { taskId: task.id, agentId, attempt, cmd: verifyCmd });
           return { ...base, ok: true, combined: true, task, branch: wt.branch, worktreePath: wt.worktreePath, sha: committed.sha };
         }
 
         const checkRes = await execCmd(cmd, wt.worktreePath, `verify-${task.id}-a${attempt}`);
         emit('verify_gate', { taskId: task.id, agentId, attempt, cmd, ok: checkRes.ok, code: checkRes.code, output: checkRes.output });
+        const committed = checkRes.ok ? await commitStaged({ worktreePath: wt.worktreePath, message }) : null;
+        const leftovers = await cleanLeftovers({ worktreePath: wt.worktreePath });
+        if (leftovers.length) emit('test_leftovers', { taskId: task.id, agentId, attempt, cmd, files: leftovers });
         if (checkRes.ok) {
-          const committed = await commitWorktreeChanges({ worktreePath: wt.worktreePath, message: `factory(${task.id}): ${task.title || task.id}` });
           return { ...base, ok: true, task, branch: wt.branch, worktreePath: wt.worktreePath, sha: committed.sha };
         }
         b.lastReason = checkRes.output || 'Verification failed';

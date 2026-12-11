@@ -508,3 +508,44 @@ test('planner scopes: a folder means the files in it, and two tasks each need a 
   });
   assert.strictEqual(escaping.status, 'planner_invalid');
 });
+
+test('files a test command writes are never committed and never blamed on the builder', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-leftover-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
+  const sourceRepo = path.join(root, 'source');
+  fs.mkdirSync(sourceRepo);
+  createTestRepo(sourceRepo);
+  const events = [];
+  let runs = 0;
+  let builderAttempts = 0;
+  const result = await runFactoryGoal({
+    goal: 'Fix add', sourceRepo, factoryDir: path.join(root, 'factory'), verifyCmd: 'run-tests',
+    builders: [{ provider: 'agy' }],
+    onEvent: ev => events.push(ev),
+    runTurn: async ({ prompt, cwd }) => {
+      if (prompt.includes('Milestone v0.1 Planner')) return { ok: true, text: JSON.stringify({ status: 'OK', tasks: [{ id: 't1', title: 'Fix add', outcome: 'a + b', ownedGlobs: ['src/add.js'] }] }) };
+      if (prompt.includes('blind independent code Reviewer')) return { ok: true, text: '{"summary":"ok","findings":[]}' };
+      builderAttempts++;
+      fs.writeFileSync(path.join(cwd, 'src', 'add.js'), builderAttempts === 1 ? 'exports.add = (a, b) => a + b + 1;\n' : 'exports.add = (a, b) => a + b;\n');
+      return { ok: true, text: 'edited' };
+    },
+    runCommand: async (cmd, cwd) => {
+      runs++;
+      // Every test run leaves a coverage folder and rewrites a tracked file.
+      fs.mkdirSync(path.join(cwd, 'coverage'), { recursive: true });
+      fs.writeFileSync(path.join(cwd, 'coverage', 'out.json'), '{}');
+      fs.writeFileSync(path.join(cwd, 'src', 'mul.js'), '// touched by the test run\n');
+      const ok = /a \+ b;/.test(fs.readFileSync(path.join(cwd, 'src', 'add.js'), 'utf8'));
+      return { ok, code: ok ? 0 : 1, output: ok ? 'pass' : 'fail' };
+    },
+  });
+  assert.strictEqual(result.status, 'awaiting_approval', result.reason);
+  // The second attempt was not failed for the first run's coverage folder.
+  assert.strictEqual(builderAttempts, 2);
+  assert.ok(events.filter(e => e.type === 'diff_scan').every(e => e.ok), JSON.stringify(events.filter(e => e.type === 'diff_scan')));
+  assert.ok(events.some(e => e.type === 'test_leftovers' && e.files.includes('coverage/') && e.files.includes('src/mul.js')));
+  // Only the builder's file reached the candidate.
+  assert.match(result.candidate.diffStat, /src\/add\.js/);
+  assert.doesNotMatch(result.candidate.diff, /coverage|touched by the test run/);
+  await result.cleanup();
+});
