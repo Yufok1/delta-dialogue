@@ -261,7 +261,7 @@ async function withBuilderPrompt({ provider, worktreePath, card, background, fee
   }
 }
 
-function buildBlindReviewPrompt({ tasks, diffStat, diff, noTests = false }) {
+function buildBlindReviewPrompt({ tasks, diffStat, diff, noTests = false, diffFile = '' }) {
   const outcomes = tasks.map(t => {
     const cs = (t.constraints || []).map(c => `  - [${c.id}] ${c.text}`).join('\n');
     return `* ${t.id}: ${t.outcome}${cs ? `\n${cs}` : ''}`;
@@ -277,8 +277,30 @@ function buildBlindReviewPrompt({ tasks, diffStat, diff, noTests = false }) {
     '',
     `Diff stat:\n${diffStat}`,
     '',
-    `Code diff:\n${diff}`,
+    diffFile
+      ? `Code diff: the complete diff is in "${diffFile}" in your working directory (it is not part of the change). Read all of it with your file tools, in sections if needed.`
+      : `Code diff:\n${diff}`,
   ].join('\n');
+}
+
+// The same limit for an Antigravity reviewer: the review prompt carries the
+// whole diff, so a big change goes to a file in the candidate worktree
+// (removed before any repro command runs) instead of being cut off.
+async function withReviewPrompt({ provider, worktreePath, parts }, run) {
+  const prompt = buildBlindReviewPrompt(parts);
+  if (provider !== 'agy' || builderPromptBytes(prompt) <= AGY_BUILDER_INLINE_BYTES) return run(prompt);
+  const diffFile = `.delta-dialogue-diff-${crypto.randomUUID()}.txt`;
+  const shortPrompt = buildBlindReviewPrompt({ ...parts, diffFile });
+  if (builderPromptBytes(shortPrompt) > AGY_BUILDER_INLINE_BYTES) {
+    return { ok: false, kind: 'error', text: 'The review prompt is too large to send to Antigravity without risking truncation, even with the diff in a file. Pick another reviewer.' };
+  }
+  const full = path.join(worktreePath, diffFile);
+  await fs.promises.writeFile(full, parts.diff, { encoding: 'utf8', flag: 'wx' });
+  try {
+    return await run(shortPrompt);
+  } finally {
+    await fs.promises.rm(full, { force: true });
+  }
 }
 
 // Agents are told the pool exists; nothing else would lead them to it.
@@ -853,7 +875,11 @@ async function runFactoryGoal({
     const revCheck = validateRoute({ provider: chosenReviewer.provider, model: chosenReviewer.model, privacyTier, role: 'reviewer' });
     if (!revCheck.ok) return await fail('blocked', revCheck.reason);
 
-    const reviewRes = await invokeAgent({
+    const reviewRes = await withReviewPrompt({
+      provider: chosenReviewer.provider,
+      worktreePath: candidate.worktreePath,
+      parts: { tasks, diffStat: candidate.diffStat, diff: candidate.diff, noTests },
+    }, prompt => invokeAgent({
       role: 'reviewer',
       agentId: `reviewer-${chosenReviewer.provider}`,
       provider: chosenReviewer.provider,
@@ -861,8 +887,8 @@ async function runFactoryGoal({
       effort: chosenReviewer.effort,
       cwd: candidate.worktreePath,
       mode: 'review',
-      prompt: buildBlindReviewPrompt({ tasks, diffStat: candidate.diffStat, diff: candidate.diff, noTests }),
-    });
+      prompt,
+    }));
     if (aborted()) return await fail('aborted', 'Stopped by the operator.');
 
     // A review that could not run or be read is flagged, never treated as a pass.

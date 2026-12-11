@@ -765,3 +765,39 @@ test('agent commands: only test and check commands, no cmd.exe operators, no cli
   assert.deepStrictEqual(envs['npx vitest run'], { npm_config_yes: 'false' });
   await result.cleanup();
 });
+
+test('a diff too big for an Antigravity reviewer\'s prompt reaches it whole in a file, removed before any repro runs', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-bigreview-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
+  const sourceRepo = path.join(root, 'source');
+  fs.mkdirSync(sourceRepo);
+  createTestRepo(sourceRepo);
+  const big = Array.from({ length: 6000 }, (_, i) => `exports.v${i} = ${i}; // line ${i} of a large generated table`).join('\n') + '\nexports.end = "Exact end of the change";\n';
+  let review = null;
+  const result = await runFactoryGoal({
+    goal: 'Add the table', sourceRepo, factoryDir: path.join(root, 'factory'), verifyCmd: 'run-tests',
+    builders: [{ provider: 'codex' }],
+    reviewer: { provider: 'agy' },
+    runCommand: async (cmd, cwd) => {
+      if (cmd !== 'run-tests') assert.ok(!fs.readdirSync(cwd).some(f => f.startsWith('.delta-dialogue-diff-')), 'the diff file is gone before repro');
+      return { ok: cmd === 'run-tests', code: 0, output: '' };
+    },
+    runTurn: async ({ prompt, cwd, provider }) => {
+      if (prompt.includes('Milestone v0.1 Planner')) return { ok: true, text: JSON.stringify({ status: 'OK', tasks: [{ id: 't1', title: 'Table', outcome: 'table', ownedGlobs: ['src/table.js'] }] }) };
+      if (prompt.includes('blind independent code Reviewer')) {
+        const file = (prompt.match(/"(\.delta-dialogue-diff-[^"]+)"/) || [])[1];
+        review = { provider, prompt, file, text: file ? fs.readFileSync(path.join(cwd, file), 'utf8') : '' };
+        return { ok: true, text: JSON.stringify({ summary: 'x', findings: [{ blocking: true, summary: 's', reproCmd: 'npm test' }] }) };
+      }
+      fs.writeFileSync(path.join(cwd, 'src', 'table.js'), big);
+      return { ok: true, text: 'done' };
+    },
+  });
+  assert.strictEqual(result.status, 'awaiting_approval', result.reason);
+  assert.strictEqual(review.provider, 'agy');
+  assert.ok(review.file, 'the prompt names the diff file');
+  assert.ok(Buffer.byteLength(review.prompt) < 128 * 1024);
+  assert.strictEqual(review.text, result.candidate.diff);
+  assert.match(review.text, /Exact end of the change/);
+  await result.cleanup();
+});
