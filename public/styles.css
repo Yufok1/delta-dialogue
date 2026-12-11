@@ -529,6 +529,22 @@ select:disabled { opacity: 0.55; cursor: not-allowed; }
   gap: 8px;
 }
 
+/* On a wide screen the council fills the window under the header: the
+   setup column scrolls on its own, and the discussion feed and the report
+   stretch to the bottom edge and keep doing so as the window is resized.
+   Narrow screens stack the columns and scroll as one page. */
+@media (min-width: 1041px) {
+  html, body { height: 100%; }
+  body { display: flex; flex-direction: column; }
+  main { flex: 1; min-height: 0; width: 100%; display: flex; flex-direction: column; overflow-y: auto; }
+  #tab-council.active { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  #tab-council .workbench { flex: 1; min-height: 480px; align-items: stretch; grid-template-rows: minmax(0, 1fr); }
+  #tab-council .sidebar { min-height: 0; overflow-y: auto; }
+  #tab-council .workspace { min-height: 0; overflow: hidden; }
+  #tab-council .view-body { flex: 1; min-height: 0; }
+  #council-transcript, #report-sections { flex: 1; min-height: 0; max-height: none; }
+}
+
 .quick-row {
   display: flex;
   flex-wrap: wrap;
