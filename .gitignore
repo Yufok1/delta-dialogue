@@ -1,0 +1,7 @@
+node_modules/
+# Runtime data: the agents' scratch folder, saved councils and transcripts.
+data/
+*.log
+.env
+.DS_Store
+Thumbs.db

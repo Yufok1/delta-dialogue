@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Delta Dialogue</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="sigil">Δ</div>
+      <div>
+        <h1>DELTA DIALOGUE</h1>
+        <div class="brand-sub">Local Multi-CLI Workbench</div>
+      </div>
+    </div>
+
+    <div class="status-group">
+      <div id="provider-bar" class="provider-bar"></div>
+      <button id="refresh-status" class="btn small ghost" title="Re-check CLI install and login status">Recheck CLIs</button>
+    </div>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="council">1. Council</button>
+      <button class="tab" data-tab="factory">2. Coding Factory</button>
+    </nav>
+  </header>
+
+  <main>
+    <!-- ================= TAB 1: COUNCIL ================= -->
+    <section id="tab-council" class="tab-panel active">
+      <div class="explainer">
+        <strong>Multi-AI Council:</strong> Seat two or more CLIs to debate a topic across rounds, read each other's replies, and pin takeaways to a Markdown report. Council seats can <strong>search and read the web</strong>, and read one folder if you give them one. They can't change files, run commands or code, or use plugins.
+      </div>
+
+      <div class="workbench">
+        <aside class="pane sidebar">
+          <div class="pane-head">
+            <h2>1. Choose Seats</h2>
+            <button id="add-seat" class="btn small">+ Add Seat</button>
+          </div>
+          <p class="help">Any CLI can sit more than once, each seat with its own model. &quot;Default model&quot; uses that CLI's own default.</p>
+          <div id="seats-list" class="stack"></div>
+
+          <div class="divider"></div>
+          <h2>2. Topic &amp; Rounds</h2>
+          <div class="field">
+            <label for="council-topic">What should they discuss?</label>
+            <textarea id="council-topic" rows="4" placeholder="Ask a design question, paste tradeoffs, or ask them to critique an idea..."></textarea>
+          </div>
+          <div class="field">
+            <label for="council-folder">Folder they can read (optional)</label>
+            <input id="council-folder" type="text" class="mono" placeholder="C:\path\to\a\project (leave empty for none)">
+            <div class="help">Claude, Kilo and Antigravity seats can open and search the files in this folder, but can't change them or run anything. Codex can't read it. Whatever they read is sent to their AI providers.</div>
+          </div>
+          <div class="row">
+            <div class="field w-90">
+              <label for="council-rounds">Rounds</label>
+              <input id="council-rounds" type="number" min="1" max="10" value="2">
+            </div>
+            <div class="actions grow">
+              <button id="start-council" class="btn primary grow">Start Discussion</button>
+              <button id="stop-council" class="btn danger" disabled>Stop</button>
+            </div>
+          </div>
+          <div id="council-error" class="notice error hidden"></div>
+
+          <div class="divider"></div>
+          <div class="pane-head">
+            <h2>3. Past Discussions</h2>
+            <button id="refresh-councils" class="btn small">Refresh</button>
+          </div>
+          <p class="help">Every discussion is saved as it happens in <code>data/councils/</code>. Click one to reopen it.</p>
+          <div id="council-list" class="stack runs-list"></div>
+        </aside>
+
+        <section class="pane workspace">
+          <div class="pane-head bar-border">
+            <div class="subnav">
+              <button id="cview-chat" class="subtab active">Live Discussion</button>
+              <button id="cview-report" class="subtab">Saved Report (<span id="report-count">0</span>)</button>
+            </div>
+            <span id="council-badge" class="status-tag">idle</span>
+          </div>
+
+          <div id="council-chat-view" class="view-body">
+            <div id="directive-bar" class="notice info hidden"></div>
+            <div id="council-logfile" class="help mono hidden"></div>
+            <div id="council-transcript" class="feed">
+              <div class="empty-state">Add your seats and a topic on the left, then click <strong>Start Discussion</strong>.</div>
+            </div>
+
+            <div class="steer-panel">
+              <form id="command-form" class="row">
+                <input id="command-input" type="text" class="grow" placeholder="Steer active council (or pick a quick directive below): e.g. REFRAME: focus on Windows security">
+                <button type="submit" class="btn">Send Directive</button>
+              </form>
+              <div class="quick-row">
+                <span class="help-inline">Steer:</span>
+                <button type="button" class="btn tiny" data-cmd="YIELD" data-send="1" title="Pause after current turn so you can redirect">Pause (YIELD)</button>
+                <button type="button" class="btn tiny" data-cmd="RESUME" data-send="1" title="Resume a paused council">Resume</button>
+                <button type="button" class="btn tiny" data-cmd="REFRAME: " title="Change the angle or topic mid-run">New Angle</button>
+                <button type="button" class="btn tiny" data-cmd="SPLIT: " title="Break the problem into separate sub-tasks">Split Steps</button>
+                <button type="button" class="btn tiny" data-cmd="NODE: " title="Lock discussion onto one subtopic">Lock Focus</button>
+                <button type="button" class="btn tiny" data-cmd="ELEVATE" data-send="1" title="Step up to higher-level architecture">Zoom Out</button>
+                <button type="button" class="btn tiny" data-cmd="CONVERGE: " title="Synthesize all viewpoints into one recommendation">Synthesize</button>
+                <button type="button" class="btn tiny" data-cmd="CLEAR" data-send="1" title="Clear active directive or pause">Clear</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="council-report-view" class="view-body hidden">
+            <div class="row bar-border pb">
+              <input id="report-title" type="text" class="grow" value="Collective Report">
+              <span id="report-rev" class="pill muted">rev 0</span>
+              <button id="save-report-title" class="btn small">Rename</button>
+              <button id="toggle-report-add" class="btn small">+ Section</button>
+              <button id="toggle-report-history" class="btn small">History</button>
+              <button id="export-report" class="btn small primary">Download .md</button>
+              <button id="clear-report" class="btn small danger">Clear</button>
+            </div>
+            <p class="help mt">Live <strong>Collective Report</strong>: council seats see this canvas on every turn and can update shared findings, totals, and open questions as an aside. Lock any section to protect it from agent edits, or revert any revision from History.</p>
+            <form id="report-add-form" class="card mt hidden">
+              <input id="report-add-heading" type="text" placeholder="Section heading (e.g. Findings, Totals, Decisions)" required>
+              <textarea id="report-add-content" rows="3" class="mt" placeholder="Section content..." required></textarea>
+              <div class="row mt">
+                <label class="help-inline"><input id="report-add-locked" type="checkbox"> Lock section (agents can't overwrite)</label>
+                <span class="grow"></span>
+                <button type="button" id="cancel-report-add" class="btn tiny">Cancel</button>
+                <button type="submit" class="btn tiny primary">Add Section</button>
+              </div>
+            </form>
+            <div id="report-history" class="card mt hidden"></div>
+            <div id="report-sections" class="feed mt"></div>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <!-- ================= TAB 2: CODING FACTORY v0.1 ================= -->
+    <section id="tab-factory" class="tab-panel">
+      <div class="explainer">
+        <strong>Coding Factory (Milestone v0.1):</strong> Automated build pipeline (not a live chat). Give it one coding goal and a committed git repo folder: it clones safely into <code>data/factory/</code>, plans disjoint tasks, edits in isolated worktrees, runs tests &amp; blind review, and stops at <strong>Human Merge Gate</strong> for your final Approve/Reject click.
+      </div>
+
+      <div class="workbench">
+        <aside class="pane sidebar">
+          <h2>Launch Factory Run</h2>
+          <div class="field">
+            <label for="f-goal">Coding Goal</label>
+            <textarea id="f-goal" rows="3" placeholder="Describe what to build or fix in plain language..."></textarea>
+          </div>
+          <div class="field">
+            <label for="f-repo">Source Git Repo Folder (must have >=1 commit)</label>
+            <input id="f-repo" type="text" placeholder="C:\path\to\your\repo">
+            <span class="help">Your real folder is never edited until you click <strong>Approve &amp; Squash-Merge</strong>.</span>
+          </div>
+          <div class="row">
+            <div class="field grow">
+              <label for="f-privacy">Repo Privacy</label>
+              <select id="f-privacy">
+                <option value="private">Private</option>
+                <option value="internal">Internal</option>
+                <option value="public">Public</option>
+              </select>
+            </div>
+            <div class="field grow">
+              <label for="f-verify">Test Command</label>
+              <input id="f-verify" type="text" placeholder="Auto-detected from repo (e.g. npm test, pytest, ...)">
+            </div>
+          </div>
+          <div class="field">
+            <label>Agents &amp; Models</label>
+            <span class="help">Pick each role's CLI, then its model. &quot;Default model&quot; uses that CLI's own default; &quot;Other&quot; lets you type any ID. Kilo free and auto models only run on Public repos.</span>
+          </div>
+          <div class="role-grid">
+            <label for="f-planner">Planner</label>
+            <select id="f-planner" data-model="f-planner-model">
+              <option value="claude" selected>claude</option>
+              <option value="codex">codex</option>
+              <option value="agy">agy</option>
+              <option value="kilo">kilo</option>
+            </select>
+            <div id="f-planner-model" class="model-slot"></div>
+
+            <label for="f-b1">Builder 1</label>
+            <select id="f-b1" data-model="f-b1-model">
+              <option value="agy" selected>agy</option>
+              <option value="codex">codex</option>
+              <option value="claude">claude</option>
+              <option value="kilo">kilo</option>
+            </select>
+            <div id="f-b1-model" class="model-slot"></div>
+
+            <label for="f-b2">Builder 2</label>
+            <select id="f-b2" data-model="f-b2-model">
+              <option value="codex" selected>codex</option>
+              <option value="agy">agy</option>
+              <option value="claude">claude</option>
+              <option value="kilo">kilo</option>
+              <option value="none">(none)</option>
+            </select>
+            <div id="f-b2-model" class="model-slot"></div>
+
+            <label for="f-rev">Reviewer</label>
+            <select id="f-rev" data-model="f-rev-model">
+              <option value="auto" selected>auto</option>
+              <option value="claude">claude</option>
+              <option value="codex">codex</option>
+              <option value="agy">agy</option>
+              <option value="kilo">kilo</option>
+            </select>
+            <div id="f-rev-model" class="model-slot"></div>
+          </div>
+          <div class="actions">
+            <button id="start-factory" class="btn primary grow">Run Pipeline</button>
+            <button id="stop-factory" class="btn danger" disabled>Stop</button>
+          </div>
+          <div id="factory-error" class="notice error hidden"></div>
+
+          <div class="divider"></div>
+          <h2>Runs</h2>
+          <div id="factory-runs" class="stack runs-list"></div>
+        </aside>
+
+        <section class="pane workspace">
+          <div class="pane-head bar-border">
+            <div class="stage-bar" id="stage-bar">
+              <span data-stage="planner">1. Plan</span>
+              <span data-stage="builders">2. Build</span>
+              <span data-stage="merge_queue">3. Merge &amp; Test</span>
+              <span data-stage="blind_review">4. Blind Review</span>
+              <span data-stage="awaiting_approval">5. Your Approval</span>
+            </div>
+            <span id="factory-badge" class="status-tag">idle</span>
+          </div>
+
+          <div id="merge-gate" class="merge-gate hidden">
+            <div class="pane-head">
+              <h3>Ready for Your Review — Approve Squash-Merge?</h3>
+              <span id="merge-meta" class="mono muted"></span>
+            </div>
+            <pre id="merge-diff" class="code-box"></pre>
+            <div id="merge-review" class="stack mt"></div>
+            <div class="row mt">
+              <input id="merge-msg" type="text" class="grow" placeholder="Squash commit message">
+              <button id="approve-merge" class="btn primary">Approve &amp; Squash-Merge</button>
+              <button id="reject-merge" class="btn danger">Reject</button>
+            </div>
+          </div>
+
+          <div class="subnav mt">
+            <button class="subtab active" data-fpane="log">Live Log</button>
+            <button class="subtab" data-fpane="audit">Audit Trail</button>
+            <button class="subtab" data-fpane="pool">Shared Pool (FTS5)</button>
+            <button class="subtab" data-fpane="workhorse">Workhorse Log</button>
+          </div>
+
+          <div id="fpane-log" class="view-body">
+            <p class="help">Real-time events from the Planner, isolated Builders, diff/test gates, and Blind Reviewer.</p>
+            <pre id="factory-log" class="code-box tall">No run active. Start a run on the left or click a past run.</pre>
+          </div>
+
+          <div id="fpane-audit" class="view-body hidden">
+            <p class="help">Complete immutable ledger of prompts, tool/MCP calls, diff scans, and gate results stored locally in SQLite + JSONL.</p>
+            <div class="row">
+              <input id="audit-q" type="text" class="grow" placeholder="Filter by agent, event type, or text...">
+              <button id="refresh-audit" class="btn small">Search</button>
+            </div>
+            <div id="audit-list" class="feed mt"></div>
+          </div>
+
+          <div id="fpane-pool" class="view-body hidden">
+            <p class="help">Local-only collective intelligence memory. Agents post hypotheses; only Reviewers or you can mark entries Verified.</p>
+            <div class="row">
+              <input id="pool-q" type="text" class="grow" placeholder="Search lessons and outcomes (FTS5)...">
+              <button id="refresh-pool" class="btn small">Search</button>
+            </div>
+            <div id="pool-list" class="feed mt"></div>
+          </div>
+
+          <div id="fpane-workhorse" class="view-body hidden">
+            <div class="pane-head">
+              <p class="help">Tail of <code>data/workhorse/live.log</code> from standalone <code>scripts/workhorse.js</code> runs.</p>
+              <button id="refresh-workhorse" class="btn small">Refresh</button>
+            </div>
+            <pre id="workhorse-box" class="code-box tall"></pre>
+          </div>
+        </section>
+      </div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

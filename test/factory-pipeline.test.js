@@ -1,0 +1,405 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { spawnSync } = require('child_process');
+const { createFactoryStore } = require('../server/factory/store');
+const { createPoolMcpServer } = require('../server/factory/mcp');
+const { runFactoryGoal } = require('../server/factory/pipeline');
+
+function createTestRepo(dir) {
+  const run = args => {
+    const r = spawnSync('git', args, { cwd: dir, encoding: 'utf8', windowsHide: true });
+    if (r.status !== 0) throw new Error(r.stderr || r.stdout);
+  };
+  fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'test'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'src', 'add.js'), 'exports.add = (a, b) => a - b;\n');
+  fs.writeFileSync(path.join(dir, 'src', 'mul.js'), 'exports.mul = (a, b) => a + b;\n');
+  fs.writeFileSync(
+    path.join(dir, 'test', 'math.test.js'),
+    'const assert = require("assert");\nconst { add } = require("../src/add");\nconst { mul } = require("../src/mul");\nassert.strictEqual(add(2, 3), 5);\nassert.strictEqual(mul(2, 3), 6);\n'
+  );
+  run(['init', '-b', 'main']);
+  run(['config', 'user.name', 'Test']);
+  run(['config', 'user.email', 'test@local']);
+  run(['add', '-A']);
+  run(['commit', '-m', 'broken math baseline']);
+}
+
+test('pipeline: Milestone v0.1 end-to-end (planner -> 2 parallel builders w/ retry -> blind review -> human merge)', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-pipe-'));
+  const sourceRepo = path.join(root, 'source');
+  const factoryDir = path.join(root, 'factory');
+  fs.mkdirSync(sourceRepo);
+  createTestRepo(sourceRepo);
+
+  const store = createFactoryStore({ dir: factoryDir });
+  const mcp = createPoolMcpServer({ store });
+  const events = [];
+  let agyAttempts = 0;
+  let reviewerCwd = '';
+
+  const fakeRunTurn = async ({ provider, cwd, prompt, extraEnv }) => {
+    if (prompt.includes('Milestone v0.1 Planner')) {
+      return {
+        ok: true,
+        kind: 'ok',
+        session: 'plan-1',
+        ms: 5,
+        text: JSON.stringify({
+          status: 'OK',
+          tasks: [
+            { id: 't-add', title: 'Fix add', outcome: 'add returns a + b', ownedGlobs: ['src/add.js'], readOnlyGlobs: ['test/**'], constraints: [{ id: 'C1', text: 'Keep exports.add signature' }], verifyCmd: 'node -e "require(\'./src/add\').add(2,3)===5||process.exit(1)"' },
+            { id: 't-mul', title: 'Fix mul', outcome: 'mul returns a * b', ownedGlobs: ['src/mul.js'], readOnlyGlobs: ['test/**'], constraints: [{ id: 'C2', text: 'Keep exports.mul signature' }], verifyCmd: 'node -e "require(\'./src/mul\').mul(2,3)===6||process.exit(1)"' },
+          ],
+        }),
+      };
+    }
+
+    if (provider === 'agy') {
+      assert.ok(extraEnv.POOL_MCP_URL && extraEnv.POOL_AGENT_TOKEN);
+      agyAttempts++;
+      if (agyAttempts === 1) {
+        // First attempt writes wrong formula so execution-feedback retry triggers.
+        fs.writeFileSync(path.join(cwd, 'src', 'add.js'), 'exports.add = (a, b) => a + b + 1;\n');
+        return { ok: true, kind: 'ok', session: 'agy-1', ms: 5, text: 'Tried add' };
+      }
+      fs.writeFileSync(path.join(cwd, 'src', 'add.js'), 'exports.add = (a, b) => a + b;\n');
+      return { ok: true, kind: 'ok', session: 'agy-1', ms: 5, text: 'Fixed add' };
+    }
+
+    if (provider === 'codex') {
+      fs.writeFileSync(path.join(cwd, 'src', 'mul.js'), 'exports.mul = (a, b) => a * b;\n');
+      return { ok: true, kind: 'ok', session: 'codex-1', ms: 5, text: 'Fixed mul' };
+    }
+
+    if (prompt.includes('blind independent code Reviewer')) {
+      reviewerCwd = cwd;
+      // Both fixes must be visible to the reviewer.
+      assert.match(fs.readFileSync(path.join(cwd, 'src', 'add.js'), 'utf8'), /a \+ b;/);
+      assert.match(fs.readFileSync(path.join(cwd, 'src', 'mul.js'), 'utf8'), /a \* b;/);
+      // One non-reproduced blocking claim (command passes!) -> must downgrade to advisory.
+      return {
+        ok: true,
+        kind: 'ok',
+        session: 'rev-1',
+        ms: 5,
+        text: JSON.stringify({
+          summary: 'Clean fixes',
+          findings: [
+            { severity: 'medium', blocking: true, file: 'src/add.js', summary: 'Suspicious check', reproCmd: 'node -e "require(\'./src/add\').add(2,3)===5||process.exit(1)"' },
+          ],
+        }),
+      };
+    }
+
+    throw new Error('Unexpected turn');
+  };
+
+  const result = await runFactoryGoal({
+    goal: 'Fix add and mul arithmetic bugs',
+    sourceRepo,
+    factoryDir,
+    privacyTier: 'private',
+    verifyCmd: 'node test/math.test.js',
+    store,
+    mcp,
+    runTurn: fakeRunTurn,
+    onEvent: ev => events.push(ev),
+  });
+
+  assert.strictEqual(result.status, 'awaiting_approval');
+  assert.strictEqual(agyAttempts, 2);
+  // Non-failing reproCmd was downgraded from blocking=true to blocking=false.
+  assert.strictEqual(result.review.findings[0].blocking, false);
+
+  // Source repo remains untouched until human approves.
+  assert.match(fs.readFileSync(path.join(sourceRepo, 'src', 'add.js'), 'utf8'), /a - b/);
+
+  // The reviewer and its repro ran inside the merged candidate, not a builder worktree.
+  assert.strictEqual(result.review.ok, true);
+  assert.ok(reviewerCwd && reviewerCwd.includes('merge-queue'), `reviewer cwd was ${reviewerCwd}`);
+
+  const merged = await result.decideMerge({ decision: 'approve', note: 'LGTM' });
+  assert.strictEqual(merged.status, 'merged');
+  assert.match(fs.readFileSync(path.join(sourceRepo, 'src', 'add.js'), 'utf8'), /a \+ b/);
+  assert.match(fs.readFileSync(path.join(sourceRepo, 'src', 'mul.js'), 'utf8'), /a \* b/);
+
+  // Outcome was recorded & verified in the pool, and full audit trail exists.
+  const poolHits = store.searchPool({ query: 'arithmetic', status: 'verified' });
+  assert.strictEqual(poolHits.length, 1);
+  assert.ok(store.queryAudit({ runId: result.runId }).length >= 6);
+
+  // The token config written for Claude turns is deleted after each turn.
+  const tmpDir = path.join(factoryDir, 'tmp');
+  assert.deepStrictEqual(fs.existsSync(tmpDir) ? fs.readdirSync(tmpDir) : [], []);
+
+  await mcp.stop();
+  store.close();
+  fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+});
+
+test('pipeline: blocks OpenRouter, handles SPEC_CONFLICT, and rejects real reproduced review blocker', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-pipe2-'));
+  const sourceRepo = path.join(root, 'source');
+  const factoryDir = path.join(root, 'factory');
+  fs.mkdirSync(sourceRepo);
+  createTestRepo(sourceRepo);
+  const store = createFactoryStore({ dir: factoryDir });
+
+  // 1. OpenRouter rejected before cloning/running.
+  const blocked = await runFactoryGoal({
+    goal: 'Test',
+    sourceRepo,
+    factoryDir,
+    builders: [{ id: 'b1', provider: 'kilo', model: 'openrouter/free' }],
+    store,
+    runTurn: async () => { throw new Error('Should not execute'); },
+  });
+  assert.strictEqual(blocked.status, 'blocked');
+
+  // 2. Planner SPEC_CONFLICT exits cleanly.
+  const conflict = await runFactoryGoal({
+    goal: 'Impossible task',
+    sourceRepo,
+    factoryDir,
+    store,
+    runTurn: async () => ({ ok: true, kind: 'ok', text: '{"status":"SPEC_CONFLICT","reason":"Contradictory spec"}', ms: 1 }),
+  });
+  assert.strictEqual(conflict.status, 'spec_conflict');
+
+  // 3. Blind Reviewer with a genuine failing reproCmd blocks merge.
+  const revBlocked = await runFactoryGoal({
+    goal: 'Fix add only',
+    sourceRepo,
+    factoryDir,
+    verifyCmd: 'node -e "require(\'./src/add\').add(2,3)===5||process.exit(1)"',
+    store,
+    runTurn: async ({ provider, cwd, prompt }) => {
+      if (prompt.includes('Planner')) {
+        return { ok: true, kind: 'ok', text: JSON.stringify({ status: 'OK', tasks: [{ id: 't1', title: 'Fix add', outcome: 'add works', ownedGlobs: ['src/add.js'], readOnlyGlobs: ['test/**'], constraints: [] }] }), ms: 1 };
+      }
+      if (provider === 'agy') {
+        fs.writeFileSync(path.join(cwd, 'src', 'add.js'), 'exports.add = (a, b) => a + b;\n');
+        return { ok: true, kind: 'ok', text: 'done', ms: 1 };
+      }
+      return {
+        ok: true,
+        kind: 'ok',
+        text: JSON.stringify({
+          summary: 'Fails negative numbers',
+          findings: [{ severity: 'high', blocking: true, file: 'src/add.js', summary: 'Fails full suite', reproCmd: 'node test/math.test.js' }],
+        }),
+        ms: 1,
+      };
+    },
+  });
+  // Fails on base commit too -> downgraded to pre-existing and forwarded to human gate instead of discarding work.
+  assert.strictEqual(revBlocked.status, 'awaiting_approval');
+  assert.strictEqual(revBlocked.review.findings[0].reproduced, true);
+  assert.strictEqual(revBlocked.review.findings[0].preExisting, true);
+  assert.strictEqual(revBlocked.review.findings[0].blocking, false);
+  await revBlocked.cleanup();
+
+  const planOne = { ok: true, kind: 'ok', ms: 1, text: JSON.stringify({ status: 'OK', tasks: [{ id: 't1', title: 'Fix add', outcome: 'add works', ownedGlobs: ['src/add.js'] }] }) };
+
+  // 4. A builder that changes nothing never reaches the approval gate.
+  const empty = await runFactoryGoal({
+    goal: 'Do nothing',
+    sourceRepo,
+    factoryDir,
+    maxRetries: 0,
+    store,
+    runTurn: async ({ prompt }) => (prompt.includes('Planner') ? planOne : { ok: true, kind: 'ok', text: 'done', ms: 1 }),
+  });
+  assert.strictEqual(empty.status, 'no_changes');
+
+  // 5. A builder that throws is reported as a failed run, not a crash.
+  const boom = await runFactoryGoal({
+    goal: 'Crash',
+    sourceRepo,
+    factoryDir,
+    store,
+    runTurn: async ({ prompt }) => {
+      if (prompt.includes('Planner')) return planOne;
+      throw new Error('CLI exploded');
+    },
+  });
+  assert.strictEqual(boom.status, 'error');
+  assert.match(boom.reason, /CLI exploded/);
+
+  // 6. An unknown provider is refused before anything runs.
+  const unknown = await runFactoryGoal({ goal: 'x', sourceRepo, factoryDir, store, builders: [{ provider: 'gpt-cli' }], runTurn: async () => { throw new Error('Should not execute'); } });
+  assert.strictEqual(unknown.status, 'blocked');
+
+  // Every run above removed the worktrees and branches it created.
+  const [clone] = fs.readdirSync(path.join(factoryDir, 'repos'));
+  const repo = path.join(factoryDir, 'repos', clone);
+  const g = args => spawnSync('git', args, { cwd: repo, encoding: 'utf8', windowsHide: true }).stdout.trim();
+  assert.strictEqual(g(['worktree', 'list', '--porcelain']).split('\n').filter(l => l.startsWith('worktree ')).length, 1);
+  assert.strictEqual(g(['branch', '--list', 'factory/*', 'candidate/*']), '');
+
+  store.close();
+  fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+});
+
+test('Antigravity receives the complete task card and reference on every builder attempt', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-pipe-context-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
+  const sourceRepo = path.join(root, 'source');
+  createTestRepo(sourceRepo);
+  const goal = 'agy\n' + 'Council history with non-ASCII text: é 世界\n'.repeat(14000) + 'Exact end of the original goal.';
+  const failureOutput = 'full test output\n'.repeat(14000) + 'Exact end of verifier output.';
+  const task = {
+    id: 't1',
+    title: 'Add the factory test entry point',
+    outcome: 'The root package runs the project suite',
+    ownedGlobs: ['package.json'],
+    readOnlyGlobs: ['test/**'],
+    constraints: [{ id: 'C11', text: 'Create package.json with a test script.' }],
+    verifyCmd: 'npm test',
+  };
+  let attempts = 0;
+  let previousFile;
+  const verificationDirs = [];
+  const result = await runFactoryGoal({
+    goal,
+    sourceRepo,
+    factoryDir: path.join(root, 'factory'),
+    builders: [{ id: 'builder-1', provider: 'agy' }],
+    verifyCmd: 'npm test',
+    runTurn: async ({ cwd, prompt }) => {
+      if (prompt.startsWith('You are the Milestone v0.1 Planner')) {
+        assert.ok(prompt.includes(goal));
+        return { ok: true, text: JSON.stringify({ status: 'OK', tasks: [task] }) };
+      }
+      if (prompt.startsWith('You are a blind independent code Reviewer')) return { ok: true, text: JSON.stringify({ summary: 'OK', findings: [] }) };
+      attempts++;
+      assert.ok(prompt.startsWith('Task [t1] Add the factory test entry point'));
+      assert.match(prompt, /Owned files .*package\.json/);
+      assert.match(prompt, /Read-only paths .*test\/\*\*/);
+      assert.match(prompt, /\[C11\] Create package\.json with a test script\./);
+      assert.match(prompt, /the factory runs this verification command for you: npm test/);
+      assert.ok(Buffer.byteLength(JSON.stringify(prompt)) < 16000);
+      const [, filename] = prompt.match(/Read "([^"]+\.txt)"/);
+      const reference = path.join(cwd, filename);
+      if (previousFile) assert.ok(!fs.existsSync(previousFile));
+      previousFile = reference;
+      const context = fs.readFileSync(reference, 'utf8');
+      assert.ok(context.endsWith(`Coding goal: ${goal}\n\nScoped pool lessons:\n(none)`));
+      if (attempts === 1) return { ok: true, text: 'No changes yet' };
+      if (attempts === 2) assert.match(context, /^Attempt 1 made no file changes/);
+      if (attempts === 3) assert.ok(context.includes(failureOutput));
+      fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ scripts: { test: 'node --test' } }));
+      return { ok: true, text: 'Created the test entry point' };
+    },
+    runCommand: async (cmd, cwd) => {
+      assert.strictEqual(cmd, 'npm test');
+      assert.ok(fs.existsSync(path.join(cwd, 'package.json')));
+      assert.ok(!fs.readdirSync(cwd).some(file => file.startsWith('.delta-dialogue-context-')));
+      verificationDirs.push(cwd);
+      return verificationDirs.length === 1 ? { ok: false, output: failureOutput } : { ok: true, output: '' };
+    },
+  });
+  assert.strictEqual(result.status, 'awaiting_approval', result.reason);
+  assert.strictEqual(attempts, 3);
+  assert.strictEqual(verificationDirs.length, 3);
+  assert.ok(!fs.existsSync(previousFile));
+  assert.ok(!result.candidate.diff.includes('.delta-dialogue-context-'));
+  await result.decideMerge({ decision: 'reject' });
+});
+
+test('test commands have no time limit, and stopping the run kills a hung one', async () => {
+  const { defaultRunCommand } = require('../server/factory/pipeline');
+  const node = JSON.stringify(process.execPath);
+  // Slow but finishes: waited for.
+  const slow = await defaultRunCommand(`${node} -e "setTimeout(() => console.log('ok'), 1500)"`, os.tmpdir());
+  assert.strictEqual(slow.ok, true);
+  assert.match(slow.output, /ok/);
+  // Never finishes: Stop kills it.
+  const ac = new AbortController();
+  const started = Date.now();
+  const hung = defaultRunCommand(`${node} -e "setInterval(() => {}, 1000)"`, os.tmpdir(), { signal: ac.signal });
+  setTimeout(() => ac.abort(), 300);
+  const stopped = await hung;
+  assert.strictEqual(stopped.ok, false);
+  assert.match(stopped.output, /Stopped/);
+  assert.ok(Date.now() - started < 8000);
+});
+
+test('pipeline security & resilience: validateShellCommand, quota fallback retry, and verified regression forwarded to human gate', async () => {
+  assert.strictEqual(validateShellCommand('npm test').ok, true);
+  assert.strictEqual(validateShellCommand('node test/math.test.js').ok, true);
+  assert.strictEqual(validateShellCommand('npm test && rm -rf /').ok, false);
+  assert.strictEqual(validateShellCommand('node -e "process.exit(1)"').ok, false);
+  assert.strictEqual(validateShellCommand('custom-op-cmd --flag', { operatorCmd: 'custom-op-cmd --flag' }).ok, true);
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-pipe3-'));
+  const sourceRepo = path.join(root, 'source');
+  const factoryDir = path.join(root, 'factory');
+  fs.mkdirSync(sourceRepo);
+  createTestRepo(sourceRepo);
+  const store = createFactoryStore({ dir: factoryDir });
+  const events = [];
+  let plannerCalls = 0;
+
+  const res = await runFactoryGoal({
+    goal: 'Fix add with regression',
+    sourceRepo,
+    factoryDir,
+    verifyCmd: 'node -e "require(\'./src/add\').add(2,3)===5||process.exit(1)"',
+    planner: { provider: 'claude', model: '' },
+    builders: [{ id: 'b1', provider: 'agy', model: '' }],
+    fallback: { provider: 'codex', model: '' },
+    store,
+    onEvent: ev => events.push(ev),
+    runTurn: async ({ provider, cwd, prompt }) => {
+      if (prompt.includes('Planner')) {
+        plannerCalls += 1;
+        if (plannerCalls === 1) return { ok: false, kind: 'error', text: 'HTTP 429 RESOURCE_EXHAUSTED quota limit', ms: 1 };
+        return {
+          ok: true,
+          kind: 'ok',
+          text: JSON.stringify({ status: 'OK', tasks: [{ id: 't1', title: 'Fix add', outcome: 'add works', ownedGlobs: ['src/add.js'], readOnlyGlobs: ['test/**'], constraints: [] }] }),
+          ms: 1,
+        };
+      }
+      if (provider === 'agy') {
+        fs.writeFileSync(path.join(cwd, 'src', 'add.js'), 'exports.add = (a, b) => (a === 2 && b === 3 ? 5 : 999);\n');
+        return { ok: true, kind: 'ok', text: 'done', ms: 1 };
+      }
+      return {
+        ok: true,
+        kind: 'ok',
+        text: JSON.stringify({
+          summary: 'Broken for 0+0',
+          findings: [
+            { severity: 'high', blocking: true, file: 'src/add.js', summary: 'Hardcoded 2+3', reproCmd: 'node test/zero.test.js' },
+          ],
+        }),
+        ms: 1,
+      };
+    },
+    runCommand: async (cmd, cwd) => {
+      if (cmd === 'node test/zero.test.js') {
+        const src = fs.readFileSync(path.join(cwd, 'src', 'add.js'), 'utf8');
+        const isBase = src.includes('a - b');
+        return { ok: isBase, code: isBase ? 0 : 1, stdout: '', stderr: isBase ? '' : 'expected 0 got 999', output: isBase ? '' : 'expected 0 got 999', ms: 1 };
+      }
+      return defaultRunCommand(cmd, cwd);
+    },
+  });
+
+  assert.strictEqual(plannerCalls, 2);
+  assert.ok(events.some(e => e.type === 'quota_fallback' && e.fromProvider === 'claude' && e.toProvider === 'codex'));
+  assert.strictEqual(res.status, 'awaiting_approval');
+  assert.strictEqual(res.reviewBlocked, true);
+  assert.strictEqual(res.review.findings[0].verifiedRegression, true);
+  assert.strictEqual(res.review.findings[0].blocking, true);
+  await res.cleanup();
+  store.close();
+  fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+});

@@ -1,0 +1,293 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { spawnSync } = require('child_process');
+const { createAppServer } = require('../server/http');
+
+function initRepo(dir) {
+  const run = args => {
+    const r = spawnSync('git', args, { cwd: dir, encoding: 'utf8', windowsHide: true });
+    if (r.status !== 0) throw new Error(r.stderr || r.stdout);
+  };
+  fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'src', 'val.js'), 'exports.val = () => 1;\n');
+  run(['init', '-b', 'main']);
+  run(['config', 'user.name', 'Test']);
+  run(['config', 'user.email', 'test@local']);
+  run(['add', '-A']);
+  run(['commit', '-m', 'init']);
+}
+
+async function waitFor(fn, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const v = await fn();
+    if (v) return v;
+    await new Promise(r => setTimeout(r, 40));
+  }
+  throw new Error('Timed out waiting for condition');
+}
+
+test('http server: serves static UI, blocks OpenRouter, runs council + commands + report board, and drives factory merge gate', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-http-'));
+  const factoryDir = path.join(root, 'factory');
+  const reportsDir = path.join(root, 'reports');
+  const councilsDir = path.join(root, 'councils');
+  const sourceRepo = path.join(root, 'source');
+  const workhorseLog = path.join(root, 'live.log');
+  fs.mkdirSync(sourceRepo);
+  initRepo(sourceRepo);
+  fs.writeFileSync(workhorseLog, 'workhorse line 1\nworkhorse line 2\n');
+
+  const seenModels = [];
+  const fakeRunTurn = async ({ provider, model, effort, cwd, prompt, persona }) => {
+    seenModels.push(`${provider}/${model || ''}${effort ? `@${effort}` : ''}`);
+    // Factory turns
+    if (prompt.includes('Milestone v0.1 Planner')) {
+      return {
+        ok: true,
+        kind: 'ok',
+        ms: 2,
+        text: JSON.stringify({
+          status: 'OK',
+          tasks: [{ id: 't1', title: 'Update val', outcome: 'val returns 7', ownedGlobs: ['src/val.js'], readOnlyGlobs: [], constraints: [] }],
+        }),
+      };
+    }
+    if (prompt.includes('Coding goal:')) {
+      fs.writeFileSync(path.join(cwd, 'src', 'val.js'), 'exports.val = () => 7;\n');
+      return { ok: true, kind: 'ok', ms: 2, text: 'updated val' };
+    }
+    if (prompt.includes('blind independent code Reviewer')) {
+      return { ok: true, kind: 'ok', ms: 2, text: JSON.stringify({ summary: 'Looks solid', findings: [] }) };
+    }
+    // Council turns
+    return {
+      ok: true,
+      kind: 'ok',
+      ms: 2,
+      session: `s-${provider}`,
+      text: `${provider} spoke (${persona ? 'self' : 'plain'})`,
+    };
+  };
+
+  const appOptions = {
+    factoryDir,
+    reportsDir,
+    councilsDir,
+    workhorseLogPath: workhorseLog,
+    runTurn: fakeRunTurn,
+    statusFn: async id => ({ id, name: id, installed: true, signedIn: 'yes', canSignIn: false }),
+    openSignInFn: id => ({ ok: true, message: `sign-in ${id}` }),
+    listModelsFn: async id => ({ provider: id, models: [{ id: `${id}-model-1`, label: 'One', free: false }], note: '' }),
+  };
+  let app = createAppServer(appOptions);
+  let { url } = await app.start({ port: 0 });
+  try {
+    // 1. Static assets & traversal block
+    const html = await fetch(`${url}/`).then(r => r.text());
+    assert.match(html, /Delta Dialogue/);
+    const traversal = await fetch(`${url}/..%2Fpackage.json`);
+    assert.strictEqual(traversal.status, 403);
+
+    // 1b. Other websites cannot drive the API (CSRF / DNS rebinding).
+    const port = new URL(url).port;
+    const evilRun = JSON.stringify({ goal: 'x', sourceRepo, verifyCmd: 'calc.exe' });
+    const crossSite = await fetch(`${url}/api/factory/runs`, { method: 'POST', headers: { 'content-type': 'application/json', origin: 'https://evil.example' }, body: evilRun });
+    assert.strictEqual(crossSite.status, 403);
+    const simplePost = await fetch(`${url}/api/factory/runs`, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: evilRun });
+    assert.strictEqual(simplePost.status, 403);
+    const rebound = await new Promise((resolve, reject) => {
+      require('http').get({ host: '127.0.0.1', port, path: '/api/factory/runs', headers: { host: `evil.example:${port}` } }, r => { r.resume(); resolve(r.statusCode); }).on('error', reject);
+    });
+    assert.strictEqual(rebound, 403);
+    assert.strictEqual((await fetch(`${url}/api/factory/runs`).then(r => r.json())).runs.length, 0);
+
+    // 1c. Model lists for the pickers.
+    const models = await fetch(`${url}/api/models?provider=kilo`).then(r => r.json());
+    assert.strictEqual(models.models[0].id, 'kilo-model-1');
+    assert.strictEqual((await fetch(`${url}/api/models?provider=nope`)).status, 400);
+
+    // 2. Status & workhorse log
+    const st = await fetch(`${url}/api/status`).then(r => r.json());
+    assert.strictEqual(st.providers.length, 4);
+    const wh = await fetch(`${url}/api/factory/workhorse-log`).then(r => r.json());
+    assert.match(wh.text, /workhorse line 2/);
+
+    // 3. OpenRouter blocked on council & factory APIs
+    const badCouncil = await fetch(`${url}/api/councils`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ members: [{ id: 'x', provider: 'kilo', model: 'openrouter/free' }], topic: 'hi', rounds: 1 }),
+    });
+    assert.strictEqual(badCouncil.status, 400);
+
+    const badFactory = await fetch(`${url}/api/factory/runs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ goal: 'x', sourceRepo, privacyTier: 'private', builders: [{ id: 'b', provider: 'kilo', model: 'kilo/gemma:free' }] }),
+    });
+    assert.strictEqual(badFactory.status, 400);
+
+    // 4. Council run + command + report board
+    const createdC = await fetch(`${url}/api/councils`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        members: [
+          { id: 'c1', provider: 'claude', personaMode: 'self', effort: 'high' },
+          { id: 'a1', provider: 'agy', personaMode: 'self' },
+        ],
+        topic: 'How should we test?',
+        rounds: 1,
+      }),
+    }).then(r => r.json());
+
+    const doneC = await waitFor(async () => {
+      const c = await fetch(`${url}/api/councils/${createdC.id}`).then(r => r.json());
+      return c.status === 'done' ? c : null;
+    });
+    assert.strictEqual(doneC.transcript.length, 2);
+    assert.deepStrictEqual(doneC.transcript.map(t => t.provider), ['claude', 'agy']);
+    assert.ok(seenModels.includes('claude/@high'), seenModels.join());
+    assert.strictEqual(doneC.transcript[0].effort, 'high');
+    assert.strictEqual(doneC.folder, '');
+
+    // An agy model that sets its own level can't be given another one.
+    const clash = await fetch(`${url}/api/councils`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ members: [{ id: 'g1', provider: 'agy', model: 'gemini-4-hydrogen-xhigh', effort: 'max' }], topic: 't' }) });
+    assert.strictEqual(clash.status, 400);
+    assert.match((await clash.json()).error, /Seat "g1": .*already sets thinking to xhigh/);
+
+    // A council can be given a folder to read; bad folders are refused.
+    for (const [folder, msg] of [['relative\\dir', /full path/], [path.join(root, 'nope'), /not found/], [workhorseLog, /not a folder/]]) {
+      const r = await fetch(`${url}/api/councils`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ members: [{ provider: 'claude' }], topic: 't', folder }) });
+      assert.strictEqual(r.status, 400, folder);
+      assert.match((await r.json()).error, msg);
+    }
+    const withFolder = await fetch(`${url}/api/councils`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ members: [{ id: 'f1', provider: 'claude' }], topic: 'Explore', rounds: 1, folder: sourceRepo }) }).then(r => r.json());
+    const doneF = await waitFor(async () => {
+      const c = await fetch(`${url}/api/councils/${withFolder.id}`).then(r => r.json());
+      return c.status === 'done' ? c : null;
+    });
+    assert.strictEqual(doneF.folder, sourceRepo);
+    assert.match(fs.readFileSync(path.join(councilsDir, `${withFolder.id}.jsonl`), 'utf8'), /"folder":/);
+    const badEffort = await fetch(`${url}/api/councils`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ members: [{ id: 'x', provider: 'claude', effort: 'high --dangerously' }], topic: 't', rounds: 1 }),
+    });
+    assert.strictEqual(badEffort.status, 400);
+
+    // Every council is logged as it happens, and listed with its seats.
+    const logLines = fs.readFileSync(path.join(councilsDir, `${createdC.id}.jsonl`), 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    assert.strictEqual(logLines[0].type, 'council_started');
+    assert.ok(!logLines[0].workspace.toLowerCase().startsWith(path.resolve(__dirname, '..').toLowerCase()));
+    assert.deepStrictEqual(logLines.filter(l => l.type === 'turn_done').map(l => l.member), ['c1', 'a1']);
+    assert.ok(!logLines.some(l => l.type === 'text'));
+    const listed = await fetch(`${url}/api/councils`).then(r => r.json());
+    // Newest first: the folder council was started last.
+    assert.strictEqual(listed.councils[0].id, withFolder.id);
+    assert.strictEqual(listed.councils[0].folder, sourceRepo);
+    assert.strictEqual(listed.councils.find(c => c.id === createdC.id).replies, 2);
+    const badSeat = await fetch(`${url}/api/councils`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ members: [{ id: 'x', provider: 'nope' }], topic: 't', rounds: 1 }),
+    });
+    assert.strictEqual(badSeat.status, 400);
+
+    const cmdRes = await fetch(`${url}/api/councils/${createdC.id}/command`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ input: 'REFRAME: Keep it simple' }),
+    }).then(r => r.json());
+    assert.strictEqual(cmdRes.name, 'REFRAME');
+
+    await fetch(`${url}/api/report/add`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ heading: 'Conclusion', author: 'c1', round: 1, content: 'Keep tests fast.' }),
+    });
+    const board = await fetch(`${url}/api/report`).then(r => r.json());
+    assert.strictEqual(board.sections.length, 1);
+
+    // 5. Coding Factory v0.1 run -> awaiting_approval -> approve squash-merge -> audit & pool populated
+    const createdF = await fetch(`${url}/api/factory/runs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        goal: 'Return 7 from val()',
+        sourceRepo,
+        privacyTier: 'private',
+        verifyCmd: 'node -e "require(\'./src/val\').val()===7||process.exit(1)"',
+        builders: [{ id: 'b1', provider: 'agy', model: 'gemini-4-hydrogen-high' }],
+        reviewer: { provider: 'codex', model: 'gpt-6.2-sol', effort: 'xhigh' },
+      }),
+    }).then(r => r.json());
+
+    // A factory run makes dozens of git calls (~0.25s each on Windows), and the
+    // test runner runs files in parallel, so allow well over the ~7s it needs alone.
+    const awaiting = await waitFor(async () => {
+      const r = await fetch(`${url}/api/factory/runs/${createdF.runId}`).then(r => r.json());
+      if (['error', 'blocked', 'gate_failed', 'planner_failed', 'planner_invalid'].includes(r.status)) {
+        throw new Error(`Factory run ended early: ${r.status}: ${r.reason}`);
+      }
+      return r.status === 'awaiting_approval' ? r : null;
+    }, 90000);
+    assert.ok(awaiting.candidate.diff.includes('=> 7'));
+    // The models picked in the form reach the agents and are shown on the run.
+    assert.ok(seenModels.includes('agy/gemini-4-hydrogen-high'), seenModels.join());
+    assert.ok(seenModels.includes('codex/gpt-6.2-sol@xhigh'), seenModels.join());
+    assert.strictEqual(awaiting.seats.builders[0].model, 'gemini-4-hydrogen-high');
+
+    // Source repo untouched before approve
+    assert.match(fs.readFileSync(path.join(sourceRepo, 'src', 'val.js'), 'utf8'), /=> 1;/);
+
+    // 5b. The server restarts while the run awaits approval. The run comes back
+    // and can still be approved, and what a dead run left behind is swept away.
+    const [cloneDir] = fs.readdirSync(path.join(factoryDir, 'repos'));
+    const cloneRepo = path.join(factoryDir, 'repos', cloneDir);
+    const deadWt = path.join(factoryDir, 'worktrees', 'run-dead-t1');
+    spawnSync('git', ['worktree', 'add', '-b', 'factory/run-dead-t1', deadWt, 'HEAD'], { cwd: cloneRepo, windowsHide: true });
+    assert.ok(fs.existsSync(deadWt));
+    await app.close();
+    app = createAppServer(appOptions);
+    ({ url } = await app.start({ port: 0 }));
+    assert.ok(!fs.existsSync(deadWt));
+    const branchList = spawnSync('git', ['branch', '--list', 'factory/*', 'candidate/*'], { cwd: cloneRepo, encoding: 'utf8', windowsHide: true }).stdout;
+    assert.doesNotMatch(branchList, /run-dead/);
+    assert.match(branchList, /candidate\//);
+    const restored = await fetch(`${url}/api/factory/runs/${createdF.runId}`).then(r => r.json());
+    // The council from before the restart reopens from its log.
+    const pastC = await fetch(`${url}/api/councils/${createdC.id}`).then(r => r.json());
+    assert.strictEqual(pastC.live, false);
+    assert.strictEqual(pastC.status, 'done');
+    assert.strictEqual(pastC.topic, 'How should we test?');
+    assert.deepStrictEqual(pastC.transcript.map(t => t.text), ['claude spoke (self)', 'agy spoke (self)']);
+    assert.strictEqual((await fetch(`${url}/api/councils/c-../x`)).status, 404);
+    assert.strictEqual(restored.status, 'awaiting_approval');
+    assert.ok(restored.candidate.diff.includes('=> 7'));
+
+    const mergeRes = await fetch(`${url}/api/factory/runs/${createdF.runId}/merge`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ decision: 'approve', commitMessage: 'feat: val returns 7' }),
+    }).then(r => r.json());
+    assert.strictEqual(mergeRes.status, 'merged');
+    assert.match(fs.readFileSync(path.join(sourceRepo, 'src', 'val.js'), 'utf8'), /=> 7;/);
+
+    const audit = await fetch(`${url}/api/factory/audit?runId=${createdF.runId}`).then(r => r.json());
+    assert.ok(audit.items.length >= 4);
+    const pool = await fetch(`${url}/api/factory/pool?q=val`).then(r => r.json());
+    assert.strictEqual(pool.entries.length, 1);
+    assert.strictEqual(pool.entries[0].status, 'verified');
+  } finally {
+    await app.close();
+    // Windows can hold a just-exited process's folder briefly; retry, and never
+    // let cleanup hide the real failure.
+    try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch {}
+  }
+});

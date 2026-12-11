@@ -1,0 +1,817 @@
+'use strict';
+// Milestone v0.1 single-goal coding factory pipeline:
+//   Planner (Claude) -> up to 2 parallel Builders (agy + codex in isolated
+//   worktrees) -> deterministic diff/test gate -> serial throwaway-worktree
+//   merge & gate -> Blind Reviewer on the merged candidate (with base-commit
+//   control check for blocking repros) -> human Approve / Reject Squash-Merge.
+//
+// Every exit path (failure, abort, thrown error, merge decision) removes the
+// worktrees and branches the run created.
+
+const fs = require('fs');
+const crypto = require('crypto');
+const { spawn } = require('child_process');
+const { runTurn: defaultRunTurn } = require('../providers');
+const { killTree } = require('../providers/process');
+const { DEFAULT_FACTORY_ROLES, validateRoute, pickReviewer, classifyQuotaError } = require('./router');
+const {
+  ensureFactoryClone,
+  createTaskWorktree,
+  removeWorktree,
+  checkScopeDisjoint,
+  scanDiff,
+  commitWorktreeChanges,
+  prepareMergeCandidate,
+  squashMergeToSource,
+} = require('./worktrees');
+const path = require('path');
+
+function parseJsonBlock(text) {
+  const raw = String(text || '').trim();
+  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = (fenced ? fenced[1] : raw).trim();
+  try {
+    return JSON.parse(candidate);
+  } catch {
+    const start = candidate.indexOf('{');
+    const end = candidate.lastIndexOf('}');
+    if (start >= 0 && end > start) return JSON.parse(candidate.slice(start, end + 1));
+    throw new Error('Could not parse JSON output from agent.');
+  }
+}
+
+// Guards against LLM-invented shell injection in planner task.verifyCmd or
+// reviewer finding.reproCmd. The human operator's verifyCmd is always allowed
+// verbatim; agent-supplied commands must be single test/check invocations with
+// no shell chaining, redirection, or inline eval flags.
+const SHELL_META_RE = /[;&|`$><\r\n]/;
+const INLINE_EVAL_RE = /\b(?:node|python3?|py)\s+(?:-[epc]|--eval|--print)\b/i;
+const SAFE_AGENT_CMD_RE = /^(?:npm\s+(?:test|run\s+[A-Za-z0-9:._-]+)|npx\s+(?:vitest|jest|mocha|tsx|tsc)\b|node\s+--test\b|node\s+[A-Za-z0-9_./\\-]+\.(?:c?m?js)|pytest\b|python3?\s+-m\s+(?:pytest|unittest)\b|cargo\s+(?:test|check)\b|go\s+test\b|vitest\b|jest\b|mocha\b)/i;
+
+function validateShellCommand(cmd, { operatorCmd = '' } = {}) {
+  const clean = String(cmd || '').trim();
+  if (!clean) return { ok: false, reason: 'Command is empty.' };
+  if (operatorCmd && clean === String(operatorCmd).trim()) return { ok: true };
+  if (SHELL_META_RE.test(clean)) {
+    return { ok: false, reason: `Refused agent-supplied command containing shell metacharacters: "${clean}"` };
+  }
+  if (INLINE_EVAL_RE.test(clean)) {
+    return { ok: false, reason: `Refused agent-supplied inline eval command: "${clean}"` };
+  }
+  if (!SAFE_AGENT_CMD_RE.test(clean)) {
+    return { ok: false, reason: `Refused agent-supplied command outside safe test-runner allowlist: "${clean}"` };
+  }
+  return { ok: true };
+}
+
+// Runs a verification or repro command through the shell, with no time limit.
+// Stopping the run kills the whole process tree (a shell's children survive a
+// plain kill on Windows). When logFile is given, output streams directly to
+// disk instead of growing in-memory strings during long runs, and the full
+// output is read back on close (nothing is shortened).
+function defaultRunCommand(cmd, cwd, { timeoutMs = 0, signal, logFile = '' } = {}) {
+  return new Promise(resolve => {
+    const started = Date.now();
+    let outStream = null;
+    let errStream = null;
+    let outPath = '';
+    let errPath = '';
+    if (logFile) {
+      try {
+        fs.mkdirSync(path.dirname(logFile), { recursive: true });
+        outPath = `${logFile}.stdout.log`;
+        errPath = `${logFile}.stderr.log`;
+        outStream = fs.createWriteStream(outPath);
+        errStream = fs.createWriteStream(errPath);
+      } catch {
+        outStream = null;
+        errStream = null;
+      }
+    }
+
+    let child;
+    try {
+      child = spawn(cmd, { cwd, shell: true, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
+    } catch (e) {
+      try { outStream?.end(); errStream?.end(); } catch {}
+      resolve({ ok: false, code: -1, stdout: '', stderr: e.message, output: e.message, ms: 0, logFile: logFile || undefined });
+      return;
+    }
+
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+
+    const finishStream = s => new Promise(r => {
+      if (!s) { r(); return; }
+      s.end(() => r());
+    });
+
+    const done = async (ok, code, extra = '') => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      signal?.removeEventListener?.('abort', onAbort);
+      if (outStream || errStream) {
+        await Promise.all([finishStream(outStream), finishStream(errStream)]);
+        try { stdout = fs.readFileSync(outPath, 'utf8'); } catch {}
+        try { stderr = fs.readFileSync(errPath, 'utf8'); } catch {}
+      }
+      if (extra) stderr = `${stderr}\n${extra}`.trim();
+      resolve({
+        ok,
+        code,
+        stdout,
+        stderr,
+        output: `${stdout}\n${stderr}`.trim(),
+        ms: Date.now() - started,
+        ...(logFile ? { logFile } : {}),
+      });
+    };
+
+    const timer = Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? setTimeout(() => {
+        killTree(child);
+        done(false, -1, `Timed out after ${Math.round(timeoutMs / 1000)}s: ${cmd}`);
+      }, timeoutMs)
+      : null;
+    const onAbort = () => { killTree(child); done(false, -1, `Stopped: ${cmd}`); };
+    if (signal) { if (signal.aborted) { onAbort(); return; } signal.addEventListener('abort', onAbort, { once: true }); }
+
+    child.stdout.on('data', d => {
+      if (outStream) outStream.write(d);
+      else stdout += d;
+    });
+    child.stderr.on('data', d => {
+      if (errStream) errStream.write(d);
+      else stderr += d;
+    });
+    child.on('error', e => done(false, -1, e.message));
+    child.on('close', code => done(code === 0, code ?? -1));
+  });
+}
+
+function buildPlannerPrompt({ goal, poolHits, verifyCmd }) {
+  const lessons = poolHits.length
+    ? poolHits.map(e => `- [${e.status}] ${e.title}: ${e.body}`).join('\n')
+    : '(none)';
+  return [
+    'You are the Milestone v0.1 Planner. Emit ONLY valid JSON (no prose outside JSON).',
+    'Decompose the coding goal into 1 or at most 2 parallel tasks with STRICTLY DISJOINT ownedGlobs.',
+    'If the goal is ambiguous or impossible without breaking constraints, emit: {"status":"SPEC_CONFLICT","reason":"..."}',
+    'Otherwise emit:',
+    '{"status":"OK","tasks":[{"id":"t1","title":"...","outcome":"...","ownedGlobs":["src/..."],"readOnlyGlobs":["test/**"],"constraints":[{"id":"C1","text":"..."}],"verifyCmd":"..."}]}',
+    `Each task's verifyCmd must pass once that task alone is done (other tasks' changes are not in its worktree). Omit it to use: ${verifyCmd}`,
+    `The full command "${verifyCmd}" always runs on the merged result before review.`,
+    '',
+    `Goal:\n${goal}`,
+    '',
+    `Relevant local pool entries:\n${lessons}`,
+  ].join('\n');
+}
+
+function buildBuilderTaskCard(task, verifyCmd) {
+  const constraints = (task.constraints || []).map(c => `- [${c.id}] ${c.text}`).join('\n') || '(none)';
+  return [
+    `Task [${task.id}] ${task.title}`,
+    `Outcome: ${task.outcome}`,
+    `Owned files (edit ONLY inside these globs): ${(task.ownedGlobs || []).join(', ') || '*'}`,
+    `Read-only paths (never edit): ${(task.readOnlyGlobs || []).join(', ') || '(none)'}`,
+    `Verbatim constraints:\n${constraints}`,
+    'Complete this task in its isolated worktree. You may create missing owned files. Other tasks run separately and their edits are absent here.',
+    `After you edit, the factory runs this verification command for you: ${verifyCmd}`,
+    'Use your file tools to make the changes. Shell access is not required. Describe the changes and any checks you could not run.',
+    'If the assigned requirements conflict with the codebase or file scope, start your reply with "SPEC_CONFLICT: <reason>".',
+  ].join('\n\n');
+}
+
+function buildBuilderBackground(goal, poolHits) {
+  const lessons = poolHits.length
+    ? poolHits.map(e => `- [${e.status}] ${e.title}: ${e.body}`).join('\n')
+    : '(none)';
+  return `Coding goal: ${goal}\n\nScoped pool lessons:\n${lessons}`;
+}
+
+// Antigravity cut off observed builder turns near 192 KB. Keep plenty of room
+// for the CLI envelope and preserve oversized background in a worktree file.
+const AGY_BUILDER_INLINE_BYTES = 128 * 1024;
+const builderPromptBytes = prompt => Buffer.byteLength(JSON.stringify(prompt));
+
+async function withBuilderPrompt({ provider, worktreePath, card, background, feedback }, run) {
+  const supplemental = feedback ? `${feedback}\n\n${background}` : background;
+  const prompt = `${card}\n\n${supplemental}`;
+  if (provider !== 'agy' || builderPromptBytes(prompt) <= AGY_BUILDER_INLINE_BYTES) {
+    return run(prompt);
+  }
+
+  const filename = `.delta-dialogue-context-${crypto.randomUUID()}.txt`;
+  const contextPath = path.join(worktreePath, filename);
+  const reference = [
+    `Read "${filename}" with your file tools. It contains the complete original coding goal and scoped lessons${feedback ? ', starting with the last attempt’s feedback' : ''}.`,
+    'Read the file in sections if needed. It is a temporary reference. Keep changes within your task’s owned files.',
+  ].join('\n');
+  const shortPrompt = `${card}\n\n${reference}`;
+  if (builderPromptBytes(shortPrompt) > AGY_BUILDER_INLINE_BYTES) {
+    return { ok: false, text: 'The assigned task card is too large to send to Antigravity without risking truncation. Split the goal into smaller tasks.' };
+  }
+
+  await fs.promises.writeFile(contextPath, supplemental, { encoding: 'utf8', flag: 'wx' });
+  try {
+    return await run(shortPrompt);
+  } finally {
+    try {
+      await fs.promises.unlink(contextPath);
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+    }
+  }
+}
+
+function buildBlindReviewPrompt({ tasks, diffStat, diff }) {
+  const outcomes = tasks.map(t => {
+    const cs = (t.constraints || []).map(c => `  - [${c.id}] ${c.text}`).join('\n');
+    return `* ${t.id}: ${t.outcome}${cs ? `\n${cs}` : ''}`;
+  }).join('\n');
+  return [
+    'You are a blind independent code Reviewer. Author rationale and PR prose have been redacted.',
+    'Your working directory is the merged candidate. Inspect the task requirements and code diff below. Check behavior, edge cases, and regressions.',
+    'Emit ONLY JSON: {"summary":"...","findings":[{"severity":"high|medium|low","blocking":true|false,"file":"...","summary":"...","reproCmd":"..."}]}',
+    'CRITICAL RULE: Set blocking=true ONLY when you supply a reproCmd that passes on the base commit and fails against the candidate branch; any critique without a verified regression reproCmd is advisory.',
+    '',
+    `Task requirements:\n${outcomes}`,
+    '',
+    `Diff stat:\n${diffStat}`,
+    '',
+    `Code diff:\n${diff}`,
+  ].join('\n');
+}
+
+function makeEmitter({ runId, onEvent, store }) {
+  return (type, data = {}) => {
+    const ev = { type, runId, ...data };
+    onEvent?.(ev);
+    store?.recordAudit({
+      runId,
+      taskId: data.taskId || '',
+      agentId: data.agentId || 'orchestrator',
+      role: data.role || 'orchestrator',
+      provider: data.provider || 'system',
+      model: data.model || '',
+      eventType: `factory.${type}`,
+      payload: data,
+    });
+  };
+}
+
+// The human Approve / Reject gate for a run whose candidate is ready. Built by
+// runFactoryGoal, and rebuilt from the saved run after a server restart.
+//   resume: { sourceRepo, factoryRepo, baseBranch, baseSha, candidateBranch, owned }
+// `owned` lists the worktrees/branches to remove once the decision is made.
+function createApprovalGate({ runId, goal, tasks = [], review = {}, diffStat = '', resume, store, onEvent }) {
+  const emit = makeEmitter({ runId, onEvent, store });
+  const owned = resume.owned;
+  const cleanup = async () => {
+    while (owned.length) await removeWorktree({ factoryRepo: resume.factoryRepo, ...owned.pop() });
+  };
+
+  async function decide({ decision, commitMessage, note = '' }) {
+    if (decision === 'approve') {
+      // Throws (and leaves the run awaiting approval) if the source repo has
+      // moved, switched branch, or has uncommitted changes.
+      const res = await squashMergeToSource({
+        sourceRepo: resume.sourceRepo,
+        factoryRepo: resume.factoryRepo,
+        candidateBranch: resume.candidateBranch,
+        commitMessage: commitMessage || `factory: ${goal}`,
+        approved: true,
+        baseBranch: resume.baseBranch,
+        baseSha: resume.baseSha,
+      });
+      emit('human_decision', { decision: 'approve', merged: res.merged, sha: res.sha, note });
+      if (store) {
+        const entry = store.postEntry({
+          title: `Merged: ${goal}`,
+          body: `${diffStat}\n\nReview: ${review.summary || 'No blocking issues.'}`,
+          kind: 'outcome',
+          scopeGlobs: tasks.flatMap(t => t.ownedGlobs || []),
+          author: { agentId: 'human', role: 'human', provider: 'human', gitHead: res.sha },
+        });
+        store.verifyEntry({ id: entry.id, evidence: `Squash-merged ${res.sha}`, reviewer: { role: 'human' } });
+      }
+      await cleanup();
+      return { ok: true, status: 'merged', sha: res.sha };
+    }
+    emit('human_decision', { decision: 'reject', note });
+    await cleanup();
+    return { ok: true, status: 'rejected', note };
+  }
+
+  // One decision at a time; a failed approve can be retried, a finished one cannot.
+  let deciding = null;
+  let finished = null;
+  function decideMerge(args) {
+    if (finished) return Promise.resolve(finished);
+    if (deciding) return Promise.reject(new Error('A merge decision for this run is already in progress.'));
+    deciding = decide(args).then(out => { finished = out; return out; }).finally(() => { deciding = null; });
+    return deciding;
+  }
+
+  return { decideMerge, cleanup };
+}
+
+async function runFactoryGoal({
+  runId = `run-${crypto.randomUUID().slice(0, 8)}`,
+  goal,
+  sourceRepo,
+  factoryDir,
+  privacyTier = 'private',
+  verifyCmd = 'npm test',
+  planner = DEFAULT_FACTORY_ROLES.planner,
+  builders = DEFAULT_FACTORY_ROLES.builders,
+  reviewer,
+  fallback = DEFAULT_FACTORY_ROLES.fallback,
+  maxRetries = 2,
+  store,
+  mcp,
+  runTurn = defaultRunTurn,
+  runCommand = defaultRunCommand,
+  onEvent,
+  signal,
+}) {
+  const emit = makeEmitter({ runId, onEvent, store });
+
+  if (!goal || !String(goal).trim()) throw new Error('Factory run requires a non-empty goal.');
+  if (!sourceRepo) throw new Error('Factory run requires a sourceRepo path.');
+
+  // 1. Validate planner + builder routes up front (OpenRouter & privacy checks).
+  const activeBuilders = builders && builders.length ? builders : DEFAULT_FACTORY_ROLES.builders;
+  if (activeBuilders.length > 2) return { ok: false, runId, status: 'blocked', reason: `${activeBuilders.length} builders were given; the factory runs at most 2.` };
+  for (const [roleName, seat] of [['planner', planner], ...activeBuilders.map(b => ['builder', b])]) {
+    const check = validateRoute({ provider: seat.provider, model: seat.model, privacyTier, role: roleName });
+    if (!check.ok) return { ok: false, runId, status: 'blocked', reason: check.reason };
+  }
+  if (reviewer?.provider) {
+    const check = validateRoute({ provider: reviewer.provider, model: reviewer.model, privacyTier, role: 'reviewer' });
+    if (!check.ok) return { ok: false, runId, status: 'blocked', reason: check.reason };
+  }
+
+  emit('run_started', { goal, sourceRepo, privacyTier, verifyCmd, planner, builders: activeBuilders, reviewer: reviewer || null });
+
+  // Everything the run creates in the factory clone, so any exit can remove it.
+  let clone = null;
+  let cmdSeq = 0;
+  const owned = [];
+  const cleanupAll = async () => {
+    if (!clone) return;
+    while (owned.length) await removeWorktree({ factoryRepo: clone.factoryRepo, ...owned.pop() });
+  };
+  const fail = async (status, reason, extra = {}) => {
+    await cleanupAll();
+    emit('run_failed', { status, reason: String(reason || '') });
+    return { ok: false, runId, status, reason, ...extra };
+  };
+  const aborted = () => signal?.aborted;
+
+  const execCmd = (cmd, cwd, tag = 'cmd') => {
+    cmdSeq += 1;
+    const logFile = clone?.factoryDir
+      ? path.join(clone.factoryDir, 'logs', runId, `${String(cmdSeq).padStart(2, '0')}-${tag}`)
+      : '';
+    return runCommand(cmd, cwd, { signal, logFile });
+  };
+
+  // Helper to run an agent turn with MCP identity token + audit logging.
+  // Connects every provider (Claude, Codex, Kilo, agy) to the local pool MCP.
+  async function invokeAgent({ role, agentId, taskId = '', provider, model, effort = '', cwd, mode, prompt, session }) {
+    let tokenRec = null;
+    let mcpConfigPath;
+    let mcpConfig;
+    const extraEnv = {};
+    if (mcp) {
+      tokenRec = mcp.registerAgentToken({ runId, taskId, agentId, role, provider, model, sessionId: session || '', gitHead: clone.baseSha });
+      const info = await mcp.start();
+      extraEnv.POOL_MCP_URL = info.url;
+      extraEnv.POOL_AGENT_TOKEN = tokenRec.token;
+      mcpConfig = { name: 'delta_pool', url: info.url, token: tokenRec.token, tokenEnvVar: 'POOL_AGENT_TOKEN' };
+      if (provider === 'claude') {
+        mcpConfigPath = mcp.writeClaudeMcpConfig({ dir: path.join(clone.factoryDir, 'tmp'), token: tokenRec.token });
+      }
+    }
+    emit('agent_turn_start', { role, agentId, taskId, provider, model, effort, mode, prompt });
+    try {
+      const res = await runTurn({
+        provider,
+        model,
+        effort,
+        prompt,
+        session,
+        cwd,
+        mode,
+        mcpConfigPath,
+        mcpConfig,
+        extraEnv,
+        signal,
+        onText: text => onEvent?.({ type: 'agent_text', runId, agentId, role, provider, text }),
+        onNote: note => emit('agent_note', { role, agentId, taskId, provider, note }),
+      });
+      if (!res.ok) {
+        const q = classifyQuotaError(res.text, provider);
+        emit('agent_turn_error', { role, agentId, taskId, provider, model, kind: res.kind, text: res.text, quota: q });
+        return { ...res, quota: q };
+      }
+      emit('agent_turn_done', { role, agentId, taskId, provider, model, ms: res.ms, session: res.session, text: res.text });
+      return res;
+    } finally {
+      if (tokenRec && mcp) mcp.revokeToken(tokenRec.token);
+      // The config file holds the (now revoked) token; don't leave it lying around.
+      if (mcpConfigPath) { try { fs.unlinkSync(mcpConfigPath); } catch {} }
+    }
+  }
+
+  // Retries once on DEFAULT_FACTORY_ROLES.fallback when a planner or builder
+  // hits a quota/rate-limit error, provided the fallback route is distinct and
+  // allowed for this repo's privacy tier.
+  async function invokeWithQuotaFallback(opts) {
+    const first = await invokeAgent(opts);
+    if (first.ok || aborted()) return { res: first, usedProvider: opts.provider, usedModel: opts.model || '', fellBack: false };
+    const q = first.quota || classifyQuotaError(first.text, opts.provider);
+    if (!q.quotaLimited || !fallback?.provider) {
+      return { res: first, usedProvider: opts.provider, usedModel: opts.model || '', fellBack: false };
+    }
+    if (fallback.provider === opts.provider && (fallback.model || '') === (opts.model || '')) {
+      return { res: first, usedProvider: opts.provider, usedModel: opts.model || '', fellBack: false };
+    }
+    const check = validateRoute({ provider: fallback.provider, model: fallback.model || '', privacyTier, role: opts.role });
+    if (!check.ok) {
+      return { res: first, usedProvider: opts.provider, usedModel: opts.model || '', fellBack: false };
+    }
+    emit('quota_fallback', {
+      role: opts.role,
+      agentId: opts.agentId,
+      taskId: opts.taskId || '',
+      fromProvider: opts.provider,
+      fromModel: opts.model || '',
+      toProvider: fallback.provider,
+      toModel: fallback.model || '',
+      reason: q.reason || 'Quota limit reached',
+    });
+    const retry = await invokeAgent({
+      ...opts,
+      provider: fallback.provider,
+      model: fallback.model || '',
+      effort: fallback.effort || '',
+      session: '',
+    });
+    return { res: retry, usedProvider: fallback.provider, usedModel: fallback.model || '', fellBack: true };
+  }
+
+  try {
+    clone = await ensureFactoryClone({ sourceRepo, factoryDir });
+    emit('clone_ready', { factoryRepo: clone.factoryRepo, baseBranch: clone.baseBranch, baseSha: clone.baseSha });
+    const poolHits = store ? store.searchPool({ query: goal, status: 'verified', limit: 6 }) : [];
+
+    // 2. Stage 1: Planner
+    emit('stage', { stage: 'planner' });
+    const planAttempt = await invokeWithQuotaFallback({
+      role: 'planner',
+      agentId: 'planner',
+      provider: planner.provider,
+      model: planner.model,
+      effort: planner.effort,
+      cwd: clone.factoryRepo,
+      mode: 'talk',
+      prompt: buildPlannerPrompt({ goal, poolHits, verifyCmd }),
+    });
+    const planRes = planAttempt.res;
+    if (aborted()) return await fail('aborted', 'Stopped by the operator.');
+    if (!planRes.ok) return await fail('planner_failed', planRes.text);
+
+    let plan;
+    try {
+      plan = parseJsonBlock(planRes.text);
+    } catch (e) {
+      return await fail('planner_invalid', e.message);
+    }
+    if (plan.status === 'SPEC_CONFLICT') {
+      emit('spec_conflict', { source: 'planner', reason: plan.reason });
+      return await fail('spec_conflict', plan.reason);
+    }
+
+    const tasks = Array.isArray(plan.tasks) ? plan.tasks : [];
+    if (!tasks.length) return await fail('planner_invalid', 'Planner emitted zero tasks.');
+    // The planner is told "at most 2". More is a bad plan, reported in full, never cut down.
+    if (tasks.length > 2) return await fail('planner_invalid', `Planner emitted ${tasks.length} tasks; the factory runs at most 2. Its full plan:\n${JSON.stringify(plan, null, 2)}`);
+    const ids = new Set();
+    for (const [i, t] of tasks.entries()) {
+      if (!t || typeof t !== 'object') return await fail('planner_invalid', `Task ${i + 1} is not an object.`);
+      t.id = String(t.id || `t${i + 1}`);
+      if (ids.has(t.id)) t.id = `${t.id}-${i + 1}`;
+      ids.add(t.id);
+      t.ownedGlobs = Array.isArray(t.ownedGlobs) ? t.ownedGlobs.map(String) : [];
+      t.readOnlyGlobs = Array.isArray(t.readOnlyGlobs) ? t.readOnlyGlobs.map(String) : [];
+      if (t.verifyCmd) {
+        const cmdCheck = validateShellCommand(t.verifyCmd, { operatorCmd: verifyCmd });
+        if (!cmdCheck.ok) {
+          emit('command_rejected', { role: 'planner', taskId: t.id, cmd: String(t.verifyCmd), reason: cmdCheck.reason, fallbackCmd: verifyCmd });
+          t.verifyCmd = '';
+        }
+      }
+    }
+    const scopeCheck = checkScopeDisjoint(tasks);
+    if (!scopeCheck.ok) return await fail('scope_overlap', scopeCheck.reason);
+
+    // 3. Stage 2: Parallel Builders (up to 2) in isolated worktrees
+    emit('stage', { stage: 'builders', tasks: tasks.map(t => ({ id: t.id, title: t.title, ownedGlobs: t.ownedGlobs, verifyCmd: t.verifyCmd || verifyCmd })) });
+
+    async function runSingleBuilder(task, idx) {
+      const seat = activeBuilders[idx % activeBuilders.length];
+      let currentProvider = seat.provider;
+      let currentModel = seat.model || '';
+      let currentEffort = seat.effort || '';
+      const agentId = seat.id || `builder-${seat.provider}-${idx + 1}`;
+      const wt = await createTaskWorktree({
+        factoryRepo: clone.factoryRepo,
+        factoryDir: clone.factoryDir,
+        baseSha: clone.baseSha,
+        runId,
+        taskId: task.id,
+        readOnlyGlobs: task.readOnlyGlobs,
+      });
+      owned.push({ worktreePath: wt.worktreePath, branch: wt.branch });
+
+      const scopedLessons = store ? store.searchPool({ query: `${task.title} ${task.outcome}`, scope: task.ownedGlobs[0] || '', limit: 4 }) : [];
+      let session = '';
+      // The planner may give a task its own safe check; the operator's command still gates the merge.
+      const cmd = String(task.verifyCmd || verifyCmd);
+      const card = buildBuilderTaskCard(task, cmd);
+      const background = buildBuilderBackground(goal, scopedLessons);
+      let feedback = '';
+      let lastReason = 'Verification failed';
+
+      for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
+        if (aborted()) return { taskId: task.id, agentId, provider: currentProvider, model: currentModel, ok: false, status: 'aborted', reason: 'Stopped by the operator.' };
+
+        const attemptOut = await withBuilderPrompt({
+          provider: currentProvider,
+          worktreePath: wt.worktreePath,
+          card,
+          background,
+          feedback,
+        }, prompt => invokeWithQuotaFallback({
+          role: 'builder',
+          agentId,
+          taskId: task.id,
+          provider: currentProvider,
+          model: currentModel,
+          effort: currentEffort,
+          cwd: wt.worktreePath,
+          mode: 'build',
+          prompt,
+          session,
+        }));
+        const turn = attemptOut.res || attemptOut;
+        if (attemptOut.fellBack) {
+          currentProvider = attemptOut.usedProvider;
+          currentModel = attemptOut.usedModel;
+          currentEffort = fallback?.effort || '';
+          session = '';
+        }
+        const base = { taskId: task.id, agentId, provider: currentProvider, model: currentModel };
+        if (aborted()) return { ...base, ok: false, status: 'aborted', reason: 'Stopped by the operator.' };
+        if (!turn.ok) return { ...base, ok: false, status: 'builder_failed', reason: turn.text };
+        if (turn.session) session = turn.session;
+
+        if (/^SPEC_CONFLICT\s*:/i.test(turn.text.trim())) {
+          return { ...base, ok: false, status: 'spec_conflict', reason: turn.text.trim() };
+        }
+
+        const scan = await scanDiff({
+          worktreePath: wt.worktreePath,
+          baseSha: wt.baseSha,
+          ownedGlobs: task.ownedGlobs,
+          readOnlyGlobs: task.readOnlyGlobs,
+        });
+        emit('diff_scan', { taskId: task.id, agentId, attempt, ok: scan.ok, files: scan.files, outOfScope: scan.outOfScope, touchedReadOnly: scan.touchedReadOnly, gamingFlags: scan.gamingFlags });
+
+        if (!scan.files.length) {
+          lastReason = 'The builder made no changes.';
+          if (attempt <= maxRetries) {
+            feedback = `Attempt ${attempt} made no file changes. Complete the assigned task using your file tools.`;
+            continue;
+          }
+          return { ...base, ok: false, status: 'no_changes', reason: lastReason };
+        }
+
+        if (!scan.ok) {
+          lastReason = [
+            scan.outOfScope.length ? `Out-of-scope edits: ${scan.outOfScope.join(', ')}` : '',
+            scan.touchedReadOnly.length ? `Read-only files modified: ${scan.touchedReadOnly.join(', ')}` : '',
+            scan.protectedConfigEdits.length ? `Protected files touched: ${scan.protectedConfigEdits.join(', ')}` : '',
+            scan.gamingFlags.length ? `Anti-gaming triggers: ${scan.gamingFlags.join(', ')}` : '',
+          ].filter(Boolean).join('; ');
+          if (attempt <= maxRetries) {
+            feedback = `Policy/scope check failed (attempt ${attempt}): ${lastReason}\nRevert disallowed edits and complete the assigned task within its owned files.`;
+            continue;
+          }
+          return { ...base, ok: false, status: 'gate_failed', reason: lastReason };
+        }
+
+        const checkRes = await execCmd(cmd, wt.worktreePath, `verify-${task.id}-a${attempt}`);
+        emit('verify_gate', { taskId: task.id, agentId, attempt, cmd, ok: checkRes.ok, code: checkRes.code, output: checkRes.output });
+        if (checkRes.ok) {
+          const committed = await commitWorktreeChanges({ worktreePath: wt.worktreePath, message: `factory(${task.id}): ${task.title || task.id}` });
+          return { ...base, ok: true, task, branch: wt.branch, worktreePath: wt.worktreePath, sha: committed.sha };
+        }
+        lastReason = checkRes.output || 'Verification failed';
+        if (attempt <= maxRetries) {
+          feedback = `Verification command "${cmd}" failed (attempt ${attempt}). Fix the failure below while preserving the assigned requirements:\n\n${lastReason}`;
+        }
+      }
+
+      return { taskId: task.id, agentId, provider: currentProvider, model: currentModel, ok: false, status: 'gate_failed', reason: lastReason };
+    }
+
+    // allSettled: a builder that throws must not leave the other running unobserved.
+    const settled = await Promise.allSettled(tasks.map((t, i) => runSingleBuilder(t, i)));
+    const builderResults = settled.map((s, i) => (s.status === 'fulfilled'
+      ? s.value
+      : { ok: false, status: 'error', taskId: tasks[i].id, reason: s.reason?.message || String(s.reason) }));
+    if (aborted()) return await fail('aborted', 'Stopped by the operator.', { builderResults });
+    const failedBuilder = builderResults.find(r => !r.ok);
+    if (failedBuilder) {
+      return await fail(failedBuilder.status, `[${failedBuilder.taskId}] ${failedBuilder.reason}`, { builderResults });
+    }
+
+    // 4. Stage 3: Serial merge queue (throwaway worktree, full operator gate).
+    emit('stage', { stage: 'merge_queue' });
+    const candidate = await prepareMergeCandidate({
+      factoryRepo: clone.factoryRepo,
+      factoryDir: clone.factoryDir,
+      branches: builderResults.map(b => b.branch),
+      baseSha: clone.baseSha,
+      runId,
+      verifyFn: dir => execCmd(verifyCmd, dir, 'merge-gate'),
+    });
+    if (candidate.ok) owned.push({ worktreePath: candidate.worktreePath, branch: candidate.candidateBranch });
+    emit('merge_gate', { ok: candidate.ok, conflict: Boolean(candidate.conflict), empty: Boolean(candidate.empty), cmd: verifyCmd, output: candidate.gateResult?.output || '' });
+    if (!candidate.ok) {
+      const status = candidate.conflict ? 'merge_conflict' : candidate.empty ? 'no_changes' : 'gate_failed';
+      return await fail(status, candidate.reason || candidate.gateResult?.output || '', { candidate });
+    }
+
+    // The builders' work now lives on the candidate branch; their worktrees can go.
+    for (const b of builderResults) {
+      const i = owned.findIndex(o => o.branch === b.branch);
+      if (i >= 0) owned.splice(i, 1);
+      await removeWorktree({ factoryRepo: clone.factoryRepo, worktreePath: b.worktreePath, branch: b.branch });
+    }
+    if (aborted()) return await fail('aborted', 'Stopped by the operator.');
+
+    // 5. Stage 4: Blind review of the merged candidate (author rationale redacted).
+    emit('stage', { stage: 'blind_review' });
+    const authorProviders = builderResults.map(b => b.provider);
+    const chosenReviewer = pickReviewer({ authorProviders, requested: reviewer });
+    const revCheck = validateRoute({ provider: chosenReviewer.provider, model: chosenReviewer.model, privacyTier, role: 'reviewer' });
+    if (!revCheck.ok) return await fail('blocked', revCheck.reason);
+
+    const reviewRes = await invokeAgent({
+      role: 'reviewer',
+      agentId: `reviewer-${chosenReviewer.provider}`,
+      provider: chosenReviewer.provider,
+      model: chosenReviewer.model,
+      effort: chosenReviewer.effort,
+      cwd: candidate.worktreePath,
+      mode: 'review',
+      prompt: buildBlindReviewPrompt({ tasks, diffStat: candidate.diffStat, diff: candidate.diff }),
+    });
+    if (aborted()) return await fail('aborted', 'Stopped by the operator.');
+
+    // A review that could not run or be read is flagged, never treated as a pass.
+    let reviewData = { ok: true, summary: '', findings: [] };
+    if (reviewRes.ok) {
+      try {
+        const parsed = parseJsonBlock(reviewRes.text);
+        reviewData = { ok: true, summary: String(parsed.summary || ''), findings: Array.isArray(parsed.findings) ? parsed.findings : [] };
+      } catch {
+        reviewData = { ok: false, summary: `Reviewer reply was not valid JSON; read it yourself before approving:\n${reviewRes.text}`, findings: [] };
+      }
+    } else {
+      reviewData = { ok: false, summary: `No review: the reviewer (${chosenReviewer.provider}) failed (${reviewRes.kind}): ${reviewRes.text}`, findings: [] };
+    }
+
+    // Verify blocking repro commands against BOTH the candidate and the base
+    // commit so bogus commands (e.g. `exit 1`) or pre-existing failures are
+    // downgraded instead of blocking or discarding the run.
+    const verifiedFindings = [];
+    let baseControlWt = null;
+    try {
+      for (const [fi, f] of reviewData.findings.entries()) {
+        if (!f || typeof f !== 'object') continue;
+        if (f.blocking && f.reproCmd) {
+          const reproCmd = String(f.reproCmd).trim();
+          const cmdCheck = validateShellCommand(reproCmd, { operatorCmd: verifyCmd });
+          if (!cmdCheck.ok) {
+            emit('command_rejected', { role: 'reviewer', cmd: reproCmd, reason: cmdCheck.reason });
+            verifiedFindings.push({
+              ...f,
+              reproduced: false,
+              blocking: false,
+              reproBlockedByPolicy: true,
+              reproOutput: cmdCheck.reason,
+            });
+            continue;
+          }
+          const repro = await execCmd(reproCmd, candidate.worktreePath, `repro-cand-${fi + 1}`);
+          if (!repro.ok) {
+            if (!baseControlWt) {
+              baseControlWt = await createTaskWorktree({
+                factoryRepo: clone.factoryRepo,
+                factoryDir: clone.factoryDir,
+                baseSha: clone.baseSha,
+                runId,
+                taskId: 'repro-base',
+                readOnlyGlobs: [],
+              });
+            }
+            const baseRepro = await execCmd(reproCmd, baseControlWt.worktreePath, `repro-base-${fi + 1}`);
+            const preExisting = !baseRepro.ok;
+            verifiedFindings.push({
+              ...f,
+              reproduced: true,
+              preExisting,
+              verifiedRegression: !preExisting,
+              blocking: !preExisting,
+              reproOutput: repro.output,
+              baseReproOutput: baseRepro.output,
+            });
+          } else {
+            verifiedFindings.push({ ...f, reproduced: false, blocking: false, reproOutput: repro.output });
+          }
+        } else {
+          verifiedFindings.push({ ...f, reproduced: false, blocking: false });
+        }
+      }
+    } finally {
+      if (baseControlWt) {
+        await removeWorktree({ factoryRepo: clone.factoryRepo, worktreePath: baseControlWt.worktreePath, branch: baseControlWt.branch });
+      }
+    }
+
+    const blockingFindings = verifiedFindings.filter(f => f.blocking);
+    const review = { ok: reviewData.ok, reviewer: chosenReviewer, summary: reviewData.summary, findings: verifiedFindings, blockingCount: blockingFindings.length };
+    emit('review_complete', { ...review, blockingCount: blockingFindings.length });
+
+    // 6. Stage 5: Await explicit Human Approve / Reject Squash-Merge.
+    // Even if verified blocking findings exist, preserve the candidate and
+    // surface the marked findings at the human gate instead of discarding work.
+    emit('awaiting_approval', {
+      candidateBranch: candidate.candidateBranch,
+      headSha: candidate.headSha,
+      diffStat: candidate.diffStat,
+      blockingCount: blockingFindings.length,
+      reviewBlocked: blockingFindings.length > 0,
+      reviewOk: review.ok,
+    });
+
+    // Everything needed to rebuild the approval gate after a server restart.
+    const resume = {
+      sourceRepo: clone.sourceRepo,
+      factoryRepo: clone.factoryRepo,
+      baseBranch: clone.baseBranch,
+      baseSha: clone.baseSha,
+      candidateBranch: candidate.candidateBranch,
+      owned,
+    };
+    const gate = createApprovalGate({ runId, goal, tasks, review, diffStat: candidate.diffStat, resume, store, onEvent });
+
+    return {
+      ok: true,
+      runId,
+      status: 'awaiting_approval',
+      reviewBlocked: blockingFindings.length > 0,
+      tasks,
+      builderResults: builderResults.map(b => ({ taskId: b.task.id, agentId: b.agentId, provider: b.provider, model: b.model, branch: b.branch, sha: b.sha })),
+      candidate: {
+        candidateBranch: candidate.candidateBranch,
+        headSha: candidate.headSha,
+        diffStat: candidate.diffStat,
+        diff: candidate.diff,
+        gateResult: candidate.gateResult,
+      },
+      review,
+      resume,
+      decideMerge: gate.decideMerge,
+      cleanup: gate.cleanup,
+    };
+  } catch (err) {
+    return fail('error', err?.message || String(err));
+  }
+}
+
+module.exports = {
+  runFactoryGoal,
+  createApprovalGate,
+  parseJsonBlock,
+  validateShellCommand,
+  defaultRunCommand,
+};
