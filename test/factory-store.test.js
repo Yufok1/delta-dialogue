@@ -29,6 +29,8 @@ test('router: blocks openrouter/* and kilo-auto/free, enforces privacy tiers', (
   assert.strictEqual(validateRoute({ provider: 'kilo', model: 'kilo/anthropic/claude-sonnet-5.5', privacyTier: 'private' }).ok, true);
   // A blank Kilo model is Kilo's default, treated as free.
   assert.strictEqual(validateRoute({ provider: 'kilo', model: '', privacyTier: 'private' }).ok, false);
+  // ...and the refusal says that no model was picked, and what to do.
+  assert.match(validateRoute({ provider: 'kilo', model: '', privacyTier: 'private', role: 'builder' }).reason, /no model picked for the builder.*Pick a paid Kilo model/);
   assert.strictEqual(validateRoute({ provider: 'gpt-cli', model: '', privacyTier: 'public' }).ok, false);
 });
 

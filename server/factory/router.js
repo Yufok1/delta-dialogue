@@ -59,11 +59,15 @@ function validateRoute({ provider, model = '', privacyTier = 'private', role = '
     return { ok: false, reason: `Model "${model}" is blocked by Delta Dialogue policy (no OpenRouter or unverified free auto-routers).` };
   }
   if (isFreeKiloModel(provider, model)) {
+    // A blank model is refused for what it might be, so say that plainly.
+    const which = String(model || '').trim()
+      ? `Kilo model "${model}" is free or auto-routed`
+      : `Kilo has no model picked for the ${role}, so it would use Kilo's own default, which may be a free model`;
     if (privacyTier !== 'public') {
-      return { ok: false, reason: `Kilo free models cannot run on "${privacyTier}" repositories; use public tier or a subscription CLI.` };
+      return { ok: false, reason: `${which}, and those cannot run on "${privacyTier}" repositories. Pick a paid Kilo model, another CLI, or the Public tier.` };
     }
     if (role === 'reviewer') {
-      return { ok: false, reason: 'Kilo free models cannot hold blocking reviewer votes.' };
+      return { ok: false, reason: `${which}, and those cannot hold blocking reviewer votes. Pick a paid Kilo model or another CLI for the reviewer.` };
     }
   }
   return { ok: true };
