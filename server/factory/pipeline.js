@@ -11,7 +11,7 @@
 const fs = require('fs');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
-const { runTurn: defaultRunTurn } = require('../providers');
+const { runTurn: defaultRunTurn, PROVIDERS } = require('../providers');
 const { killTree } = require('../providers/process');
 const { DEFAULT_FACTORY_ROLES, validateRoute, pickReviewer, classifyQuotaError } = require('./router');
 const {
@@ -475,13 +475,14 @@ async function runFactoryGoal({
   };
 
   // Helper to run an agent turn with MCP identity token + audit logging.
-  // Connects every provider (Claude, Codex, Kilo, agy) to the local pool MCP.
+  // Connects Claude, Codex and Kilo to the local pool MCP; agy can't be
+  // limited to that one server, so it gets none (see providers/agy.js).
   async function invokeAgent({ role, agentId, taskId = '', provider, model, effort = '', cwd, mode, prompt, session }) {
     let tokenRec = null;
     let mcpConfigPath;
     let mcpConfig;
     const extraEnv = {};
-    if (mcp) {
+    if (mcp && PROVIDERS[provider]?.poolAccess !== false) {
       tokenRec = mcp.registerAgentToken({ runId, taskId, agentId, role, provider, model, sessionId: session || '', gitHead: clone.baseSha });
       const info = await mcp.start();
       extraEnv.POOL_MCP_URL = info.url;

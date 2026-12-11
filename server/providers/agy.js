@@ -12,6 +12,11 @@ const { contextBlock } = require('./common');
 // Permission rules use agy's own action names (found in agy itself; agy logs
 // and ignores any it doesn't know). MCP tools and the URL actions that run or
 // download things are always denied; reading web pages (read_url) is not.
+// MCP stays denied even for the factory's pool: agy ranks Deny above Allow,
+// so mcp(*) can't be denied with only the pool allowed, and the servers it
+// would otherwise load (the user's own config, the repo's .agents folder,
+// plugins) can't all be named to deny them one by one. So agy seats get no
+// pool.
 const NO_EXTRAS = ['mcp(*)', 'execute_url(*)', 'download_url(*)'];
 // Talk mode: no commands, no file reads or writes. A council with a folder may
 // read it: the folder is added to agy's workspace, and allowNonWorkspaceAccess
@@ -34,6 +39,13 @@ const SETTINGS_BUILD = JSON.stringify({
   agentMode: '',
   allowNonWorkspaceAccess: false,
   permissions: { deny: ['command(*)', ...NO_EXTRAS] },
+});
+// Review mode: reads the candidate, no edits, no commands.
+const SETTINGS_REVIEW = JSON.stringify({
+  agentMode: '',
+  toolPermission: 'request-review',
+  allowNonWorkspaceAccess: false,
+  permissions: { deny: ['command(*)', 'write_file(*)', ...NO_EXTRAS] },
 });
 
 function parser() {
@@ -112,38 +124,15 @@ module.exports = {
   posixPaths: () => [],
   // Can read a council's folder (see SETTINGS_TALK_FOLDER).
   readsFolder: true,
-  args({ model, effort, session, cwd, timeoutMs, mode = 'talk', folder = '', mcpConfig }) {
+  // No factory pool (see NO_EXTRAS).
+  poolAccess: false,
+  args({ model, effort, session, cwd, timeoutMs, mode = 'talk', folder = '' }) {
     const isBuild = mode === 'build';
     const isReview = mode === 'review';
     const readFolder = mode === 'talk' && !!folder;
     const conflict = effortConflict(model, effort);
     if (conflict) throw new Error(conflict);
-    let settingsJson = isBuild ? SETTINGS_BUILD : readFolder ? SETTINGS_TALK_FOLDER : SETTINGS_TALK;
-    if ((isBuild || isReview) && mcpConfig && mcpConfig.url) {
-      const mcpName = String(mcpConfig.name || 'delta_pool');
-      const deny = isReview
-        ? ['command(*)', 'write_file(*)', 'execute_url(*)', 'download_url(*)']
-        : ['command(*)', 'execute_url(*)', 'download_url(*)'];
-      settingsJson = JSON.stringify({
-        agentMode: '',
-        ...(isReview ? { toolPermission: 'request-review' } : {}),
-        allowNonWorkspaceAccess: false,
-        permissions: { deny },
-        mcpServers: {
-          [mcpName]: {
-            url: String(mcpConfig.url),
-            ...(mcpConfig.token ? { headers: { Authorization: `Bearer ${mcpConfig.token}` } } : {}),
-          },
-        },
-      });
-    } else if (isReview) {
-      settingsJson = JSON.stringify({
-        agentMode: '',
-        toolPermission: 'request-review',
-        allowNonWorkspaceAccess: false,
-        permissions: { deny: ['command(*)', 'write_file(*)', ...NO_EXTRAS] },
-      });
-    }
+    const settingsJson = isBuild ? SETTINGS_BUILD : isReview ? SETTINGS_REVIEW : readFolder ? SETTINGS_TALK_FOLDER : SETTINGS_TALK;
     const a = ['--input-format', 'stream-json', '--output-format', 'stream-json',
       '--add-dir', cwd, '--print-timeout', `${timeoutMs > 0 ? Math.max(1, Math.ceil(timeoutMs / 1000)) : 0}s`, // 0s: agy waits until the turn completes
       '--disable-slash-commands', '--settings', settingsJson];
@@ -161,4 +150,5 @@ module.exports = {
   SETTINGS_TALK,
   SETTINGS_TALK_FOLDER,
   SETTINGS_BUILD,
+  SETTINGS_REVIEW,
 };

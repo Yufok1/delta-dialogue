@@ -694,7 +694,7 @@ test('a turn that fails with a status also shows what the CLI wrote to stderr', 
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('factory MCP pool wiring: codex, kilo, and agy receive process-local MCP config in build/review modes without touching user config', () => {
+test('factory MCP pool wiring: codex and kilo receive process-local MCP config in build/review modes without touching user config, and agy gets none', () => {
   const mcpConfig = { name: 'delta_pool', url: 'http://127.0.0.1:45555/mcp', token: 'tok-secret', tokenEnvVar: 'POOL_AGENT_TOKEN' };
 
   // Codex: -c overrides with bearer_token_env_var (never leaks token on CLI), does not disable delta_pool
@@ -715,13 +715,17 @@ test('factory MCP pool wiring: codex, kilo, and agy receive process-local MCP co
   assert.strictEqual(kiloCfg.mcp.delta_pool.headers.Authorization, 'Bearer tok-secret');
   assert.strictEqual(kiloCfg.agent[PROVIDERS.kilo.AGENT].permission['delta_pool_*'], 'allow');
 
-  // Antigravity: --settings JSON includes mcpServers and allows MCP while still denying command/execute_url/download_url
-  const agyArgs = PROVIDERS.agy.args({ cwd: '/tmp/wt', mode: 'build', mcpConfig });
-  const settingsIdx = agyArgs.indexOf('--settings');
-  const agySettings = JSON.parse(agyArgs[settingsIdx + 1]);
-  assert.strictEqual(agySettings.mcpServers.delta_pool.url, 'http://127.0.0.1:45555/mcp');
-  assert.ok(agySettings.permissions.deny.includes('command(*)'));
-  assert.ok(!agySettings.permissions.deny.includes('mcp(*)'));
+  // Antigravity ranks Deny above Allow, so it can't allow only the pool while
+  // denying the user's own servers: it gets no pool, and every MCP tool stays denied.
+  assert.strictEqual(PROVIDERS.agy.poolAccess, false);
+  for (const mode of ['build', 'review']) {
+    const agyArgs = PROVIDERS.agy.args({ cwd: '/tmp/wt', mode, mcpConfig });
+    const agySettings = JSON.parse(agyArgs[agyArgs.indexOf('--settings') + 1]);
+    assert.strictEqual(agySettings.mcpServers, undefined, mode);
+    assert.ok(agySettings.permissions.deny.includes('mcp(*)'), mode);
+    assert.ok(agySettings.permissions.deny.includes('command(*)'), mode);
+    assert.ok(!agyArgs.join(' ').includes('tok-secret'), mode);
+  }
 });
 
 test('agy builders cannot reach outside their worktree, with or without the pool', () => {

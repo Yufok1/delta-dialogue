@@ -71,7 +71,10 @@ npm test                          # offline + local git unit/integration tests
   - Antigravity's commands, file reads and writes, MCP tools, `execute_url`
     and `download_url` are denied.
   Factory builders keep their file tools, but Codex and Antigravity builders
-  also lose plugins, computer and browser use, MCP servers and downloads.
+  also lose plugins, computer and browser use, your MCP servers and downloads.
+  Claude, Codex and Kilo factory agents get one MCP server, the factory's own
+  pool. Antigravity agents get none: agy ranks a deny above an allow, so it
+  can't allow the pool while denying every other server.
   All of them run in an empty folder outside every project
   (`%LOCALAPPDATA%\DeltaDialogue\council` on Windows; set
   `DELTA_TALK_WORKSPACE` to change it). The CLIs load `AGENTS.md`, `CLAUDE.md`

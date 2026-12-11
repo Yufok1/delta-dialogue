@@ -60,7 +60,9 @@ test('pipeline: Milestone v0.1 end-to-end (planner -> 2 parallel builders w/ ret
     }
 
     if (provider === 'agy') {
-      assert.ok(extraEnv.POOL_MCP_URL && extraEnv.POOL_AGENT_TOKEN);
+      // Antigravity can't be limited to the pool server, so it gets no pool.
+      assert.ok(!extraEnv.POOL_MCP_URL && !extraEnv.POOL_AGENT_TOKEN);
+      assert.doesNotMatch(prompt, /delta_pool/);
       agyAttempts++;
       if (agyAttempts === 1) {
         // First attempt writes wrong formula so execution-feedback retry triggers.
@@ -72,6 +74,8 @@ test('pipeline: Milestone v0.1 end-to-end (planner -> 2 parallel builders w/ ret
     }
 
     if (provider === 'codex') {
+      assert.ok(extraEnv.POOL_MCP_URL && extraEnv.POOL_AGENT_TOKEN);
+      assert.match(prompt, /A tool server named delta_pool is connected/);
       fs.writeFileSync(path.join(cwd, 'src', 'mul.js'), 'exports.mul = (a, b) => a * b;\n');
       return { ok: true, kind: 'ok', session: 'codex-1', ms: 5, text: 'Fixed mul' };
     }
