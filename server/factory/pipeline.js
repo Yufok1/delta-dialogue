@@ -216,7 +216,9 @@ function buildBuilderTaskCard(task, verifyCmd, { combined = false, noTests = fal
       : combined
       ? `Your task has no check that can pass with only your part done, so after every task is done the factory runs this verification command on all of them combined: ${verifyCmd}. If it fails, you get the output and another attempt.`
       : `After you edit, the factory runs this verification command for you: ${verifyCmd}`,
-    'Use your file tools to make the changes. Shell access is not required. Describe the changes and any checks you could not run.',
+    noTests
+      ? 'Use your file tools to make the changes; you do not need to run any commands. Describe the changes and anything you could not check.'
+      : 'Use your file tools to make the changes; you do not need to run any commands, because the factory runs the check above itself. Describe the changes and anything you could not check.',
     'If the assigned requirements conflict with the codebase or file scope, start your reply with "SPEC_CONFLICT: <reason>".',
   ].join('\n\n');
 }
