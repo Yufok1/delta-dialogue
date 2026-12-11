@@ -268,6 +268,15 @@ function buildBlindReviewPrompt({ tasks, diffStat, diff, noTests = false }) {
   ].join('\n');
 }
 
+// Agents are told the pool exists; nothing else would lead them to it.
+function poolNote(name, role) {
+  return [
+    `A tool server named ${name} is connected. Its pool holds lessons from earlier factory runs on this machine:`,
+    'pool_search finds them, pool_get reads one, and pool_post records a lesson worth keeping for later runs (it starts as a hypothesis).',
+    role === 'reviewer' ? 'pool_verify marks a lesson verified once you have checked it, and pool_dispute marks one wrong.' : '',
+  ].filter(Boolean).join(' ');
+}
+
 function makeEmitter({ runId, onEvent, store }) {
   return (type, data = {}) => {
     const ev = { type, runId, ...data };
@@ -434,8 +443,9 @@ async function runFactoryGoal({
       extraEnv.POOL_AGENT_TOKEN = tokenRec.token;
       mcpConfig = { name: 'delta_pool', url: info.url, token: tokenRec.token, tokenEnvVar: 'POOL_AGENT_TOKEN' };
       if (provider === 'claude') {
-        mcpConfigPath = mcp.writeClaudeMcpConfig({ dir: path.join(clone.factoryDir, 'tmp'), token: tokenRec.token });
+        mcpConfigPath = mcp.writeClaudeMcpConfig({ dir: path.join(clone.factoryDir, 'tmp'), token: tokenRec.token, name: mcpConfig.name });
       }
+      prompt = `${prompt}\n\n${poolNote(mcpConfig.name, role)}`;
     }
     emit('agent_turn_start', { role, agentId, taskId, provider, model, effort, mode, prompt });
     try {

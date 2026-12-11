@@ -8,9 +8,13 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
+const POOL_SERVER_NAME = 'delta_pool';
+
+// Tool names use only letters, digits and _ : several model APIs refuse a dot
+// in a tool name. The dotted names of earlier versions still work.
 const TOOLS = [
   {
-    name: 'pool.search',
+    name: 'pool_search',
     description: 'Search the local collective intelligence pool (FTS5 BM25) filtered by status or file scope.',
     inputSchema: {
       type: 'object',
@@ -23,7 +27,7 @@ const TOOLS = [
     },
   },
   {
-    name: 'pool.get',
+    name: 'pool_get',
     description: 'Fetch a single collective intelligence pool entry by ID.',
     inputSchema: {
       type: 'object',
@@ -32,7 +36,7 @@ const TOOLS = [
     },
   },
   {
-    name: 'pool.since',
+    name: 'pool_since',
     description: 'List collective intelligence pool entries updated after an ISO timestamp.',
     inputSchema: {
       type: 'object',
@@ -40,7 +44,7 @@ const TOOLS = [
     },
   },
   {
-    name: 'pool.post',
+    name: 'pool_post',
     description: 'Post a new hypothesis/lesson/decision to the collective intelligence pool.',
     inputSchema: {
       type: 'object',
@@ -57,7 +61,7 @@ const TOOLS = [
     },
   },
   {
-    name: 'pool.verify',
+    name: 'pool_verify',
     description: 'Mark a pool hypothesis as verified with commit/test evidence (reviewer/integrator only).',
     inputSchema: {
       type: 'object',
@@ -66,7 +70,7 @@ const TOOLS = [
     },
   },
   {
-    name: 'pool.dispute',
+    name: 'pool_dispute',
     description: 'Mark a pool entry as disputed, superseded, or retracted.',
     inputSchema: {
       type: 'object',
@@ -129,13 +133,13 @@ function createPoolMcpServer({ store }) {
   }
 
   function callTool(name, args = {}, identity) {
-    switch (name) {
-      case 'pool.search': return store.searchPool(args);
-      case 'pool.get': return store.getEntry(args.id);
-      case 'pool.since': return store.sinceEntries(args);
-      case 'pool.post': return store.postEntry({ ...args, author: identity });
-      case 'pool.verify': return store.verifyEntry({ id: args.id, evidence: args.evidence, reviewer: identity });
-      case 'pool.dispute': return store.disputeEntry({ id: args.id, reason: args.reason, status: args.status || 'disputed', author: identity });
+    switch (String(name).replace(/^pool\./, 'pool_')) {
+      case 'pool_search': return store.searchPool(args);
+      case 'pool_get': return store.getEntry(args.id);
+      case 'pool_since': return store.sinceEntries(args);
+      case 'pool_post': return store.postEntry({ ...args, author: identity });
+      case 'pool_verify': return store.verifyEntry({ id: args.id, evidence: args.evidence, reviewer: identity });
+      case 'pool_dispute': return store.disputeEntry({ id: args.id, reason: args.reason, status: args.status || 'disputed', author: identity });
       default: throw new Error(`Unknown MCP tool "${name}".`);
     }
   }
@@ -232,7 +236,8 @@ function createPoolMcpServer({ store }) {
     boundPort = 0;
   }
 
-  function writeClaudeMcpConfig({ dir, token, name = 'ledger' }) {
+  // The same server name every CLI gets, so prompts and permissions name one.
+  function writeClaudeMcpConfig({ dir, token, name = POOL_SERVER_NAME }) {
     if (!boundPort) throw new Error('MCP server must be started before writing config.');
     fs.mkdirSync(dir, { recursive: true });
     const file = path.join(dir, `mcp-${crypto.randomUUID().slice(0, 8)}.json`);
@@ -252,4 +257,4 @@ function createPoolMcpServer({ store }) {
   return { start, stop, registerAgentToken, revokeToken, writeClaudeMcpConfig, TOOLS };
 }
 
-module.exports = { createPoolMcpServer, TOOLS };
+module.exports = { createPoolMcpServer, TOOLS, POOL_SERVER_NAME };

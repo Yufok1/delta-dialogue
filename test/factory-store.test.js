@@ -131,9 +131,17 @@ test('mcp server: enforces token auth, stamps provenance, gates verify, and audi
 
   const cfgPath = mcp.writeClaudeMcpConfig({ dir, token: reviewerTok.token });
   assert.ok(fs.existsSync(cfgPath));
+  // One server name for every CLI.
+  assert.deepStrictEqual(Object.keys(JSON.parse(fs.readFileSync(cfgPath, 'utf8')).mcpServers), ['delta_pool']);
 
   const mcpAudit = store.queryAudit({ runId: 'r9', eventType: 'mcp.tool_call' });
   assert.strictEqual(mcpAudit.length, 3);
+
+  // Tool names that every model API accepts; the old dotted names still work.
+  for (const t of mcp.TOOLS) assert.match(t.name, /^[A-Za-z0-9_]+$/);
+  const found = await call(reviewerTok.token, 'pool_search', { query: 'FTS5' });
+  assert.strictEqual(found.isError, false);
+  assert.ok(JSON.parse(found.text).some(e => e.id === created.id));
 
   await mcp.stop();
   store.close();

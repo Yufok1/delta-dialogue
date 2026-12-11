@@ -405,6 +405,10 @@ test('build and review modes configure provider permissions safely', () => {
   assert.ok(claudeBuild.includes('Read,Edit,Write,Glob,Grep'));
   assert.ok(claudeBuild.includes('acceptEdits'));
   assert.ok(claudeBuild.includes('--mcp-config'));
+  // Headless: the pool's tools are pre-approved, or every call is refused.
+  assert.strictEqual(claudeBuild[claudeBuild.indexOf('--allowedTools') + 1], 'mcp__delta_pool');
+  const claudeReviewPool = PROVIDERS.claude.args({ mode: 'review', mcpConfigPath: 'mcp.json', mcpConfig: { name: 'delta_pool' } });
+  assert.strictEqual(claudeReviewPool[claudeReviewPool.indexOf('--allowedTools') + 1], 'mcp__delta_pool');
 
   const claudeReview = PROVIDERS.claude.args({ mode: 'review' });
   assert.ok(claudeReview.includes('Read,Glob,Grep'));

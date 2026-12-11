@@ -85,7 +85,7 @@ module.exports = {
   posixPaths: () => [path.join(home(), '.local', 'bin', 'claude')],
   // Can read a council's folder (see args).
   readsFolder: true,
-  args({ model, effort, session, persona, mode = 'talk', mcpConfigPath, folder = '' }) {
+  args({ model, effort, session, persona, mode = 'talk', mcpConfigPath, mcpConfig, folder = '' }) {
     // Reviewers read only: the factory runs their repro commands itself.
     // Council seats can research on the web, but not touch files or run code.
     // Given a folder, they can also read it: restricted mode confines the file
@@ -101,7 +101,12 @@ module.exports = {
     if (mode === 'build') a.push('--permission-mode', 'acceptEdits');
     // A headless run can't ask permission, so the web tools are pre-approved.
     if (mode === 'talk') a.push('--allowedTools', WEB_TOOLS);
-    if (mcpConfigPath) a.push('--mcp-config', mcpConfigPath);
+    if (mcpConfigPath) {
+      a.push('--mcp-config', mcpConfigPath);
+      // A headless run can't ask permission, so the pool's tools are
+      // pre-approved; without this every call to them is refused.
+      if (mode !== 'talk') a.push('--allowedTools', `mcp__${String(mcpConfig?.name || 'delta_pool')}`);
+    }
     if (model) a.push('--model', model);
     if (effort) a.push('--effort', effort);
     if (session) a.push('--resume', session);
