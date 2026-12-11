@@ -144,3 +144,31 @@ test('worktrees: isolated clone, read-only test lock, anti-gaming scan, rebase m
   await removeWorktree({ factoryRepo, worktreePath: cand.worktreePath, branch: cand.candidateBranch });
   fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 });
+
+test('worktrees: a read-only lock keeps executable files executable and leaves symlink targets alone', { skip: process.platform === 'win32' }, async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-wt-mode-'));
+  const sourceRepo = path.join(root, 'source');
+  const factoryDir = path.join(root, 'factory');
+  fs.mkdirSync(sourceRepo);
+  initRepo(sourceRepo);
+  const outside = path.join(root, 'outside.txt');
+  fs.writeFileSync(outside, 'not in the repo\n');
+  fs.writeFileSync(path.join(sourceRepo, 'test', 'run.sh'), '#!/bin/sh\nexit 0\n');
+  fs.chmodSync(path.join(sourceRepo, 'test', 'run.sh'), 0o755);
+  fs.symlinkSync(outside, path.join(sourceRepo, 'test', 'link.txt'));
+  spawnSync('git', ['add', '-A'], { cwd: sourceRepo });
+  spawnSync('git', ['commit', '-qm', 'exec and link'], { cwd: sourceRepo });
+
+  const { factoryRepo, baseSha } = await ensureFactoryClone({ sourceRepo, factoryDir });
+  const wt = await createTaskWorktree({ factoryRepo, factoryDir, baseSha, runId: 'r', taskId: 't', readOnlyGlobs: ['test/**'] });
+  const mode = fs.statSync(path.join(wt.worktreePath, 'test', 'run.sh')).mode & 0o777;
+  assert.strictEqual(mode & 0o222, 0, 'write bits are taken away');
+  assert.strictEqual(mode & 0o111, 0o111, 'exec bits stay');
+  assert.strictEqual(fs.statSync(outside).mode & 0o200, 0o200, 'a symlink target outside the worktree is not locked');
+
+  // Git sees no change, so the scan does not blame the builder for it.
+  const scan = await scanDiff({ worktreePath: wt.worktreePath, baseSha, ownedGlobs: ['src/**'], readOnlyGlobs: ['test/**'] });
+  assert.deepStrictEqual(scan.files, []);
+  await removeWorktree({ factoryRepo, worktreePath: wt.worktreePath, branch: wt.branch });
+  fs.rmSync(root, { recursive: true, force: true });
+});

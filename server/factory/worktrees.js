@@ -162,6 +162,10 @@ function checkScopeDisjoint(cards = []) {
   return { ok: true };
 }
 
+// Locking takes away only the write bits, and unlocking gives the owner's
+// back, so an executable file stays executable (git records that bit, and a
+// changed mode would show up as an edit of a read-only file). Symlinks are
+// skipped: chmod follows them, and the target may be outside the worktree.
 function setReadOnlyForGlobs(worktreePath, globs = [], readonly = true) {
   if (!globs.length || !fs.existsSync(worktreePath)) return [];
   const changed = [];
@@ -169,11 +173,13 @@ function setReadOnlyForGlobs(worktreePath, globs = [], readonly = true) {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       if (entry.name === '.git' || entry.name === 'node_modules') continue;
       const full = path.join(dir, entry.name);
+      if (entry.isSymbolicLink()) continue;
       if (entry.isDirectory()) { walk(full); continue; }
       const rel = normalizeRel(path.relative(worktreePath, full));
       if (matchAnyGlob(rel, globs)) {
         try {
-          fs.chmodSync(full, readonly ? 0o444 : 0o644);
+          const mode = fs.lstatSync(full).mode & 0o7777;
+          fs.chmodSync(full, readonly ? mode & ~0o222 : mode | 0o200);
           changed.push(rel);
         } catch {}
       }
